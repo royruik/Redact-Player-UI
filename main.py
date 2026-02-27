@@ -332,9 +332,11 @@ class RedactPlayer:
         if (self.video is None) and (self.video_file_path is not None) and len(self.video_file_path):
             if os.path.exists("temp_dir_face/video_face.mp4"):
                 in_video_path = "temp_dir_face/video_face.mp4"
-                self.face_video_file_path = in_video_path
             else:
                 in_video_path = self.video_file_path
+
+            self.face_video_file_path = in_video_path
+
             self.video = cv2.VideoCapture(in_video_path)
             self.fps = self.video.get(cv2.CAP_PROP_FPS)
             self.frame_w = int(self.video.get(cv2.CAP_PROP_FRAME_WIDTH))

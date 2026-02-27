@@ -1,0 +1,9 @@
+I am attaching a screenshot of current GUI. Please be advised NOT to share this image in any public platform as this contains our private data.
+
+With the current GUI, we are able to select interested regions in a frame and redact it. Below are few items to improve/new features.
+Our data is in 4K resolution and the current design of redaction process is slow and not efficient. We need to improve video displaying efficiency and perform redaction on the fly.
+We have multiple 4K videos recorded from different view points. In GUI, develop a new feature to view multiple videos at the same time and synchronize them based on their timestamps.
+Along with normal RGB videos, we also have DICOM fluoroscopy files. These files are like video files but not continuous and will have lot of gaps. Build a feature in UI to view video and fluoroscopy images side by side (again synchronized based on timestamps).
+It would be also nice to have audio capability in the GUI.
+
+In a nutshell, we would like to have ability to view and synchronize multiple videos and different data modalities such as DICOM files and audio files.
