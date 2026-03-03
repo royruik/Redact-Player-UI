@@ -25,3 +25,13 @@ Fronty.wav Siren Sound 0:1:40
 Zoomy.wav Siren Sound 0:0:50
 Fronty video starts 12:39:28
 Zoomy video starts 12:40:18
+
+
+March 2nd:
+Choose file path function is replaced by add Feed function; canvas rebuild to be fit maximum of 4 feeds (improvable for more)
+More work-
+Now: Noticable delayed speed of videos-- playback speed not appliable
+Later: Redact selection-- there is a primary video (that we can select to redact), aim is to be able to redact every video (seems like a simple work)
+Export logic-- might put buttons under videos, or right-clicks (or both).
+Later on focus for UI-
+Bigger canvas to allow the screen have better view, maybe smaller bottons on the bottom and remove unnecessary components like just like a real video player.
