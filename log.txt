@@ -1,3 +1,4 @@
+Project Description
 I am attaching a screenshot of current GUI. Please be advised NOT to share this image in any public platform as this contains our private data.
 
 With the current GUI, we are able to select interested regions in a frame and redact it. Below are few items to improve/new features.
@@ -7,3 +8,20 @@ Along with normal RGB videos, we also have DICOM fluoroscopy files. These files 
 It would be also nice to have audio capability in the GUI.
 
 In a nutshell, we would like to have ability to view and synchronize multiple videos and different data modalities such as DICOM files and audio files.
+
+Test files:
+I have recorded a sample audio video files at 4k resolution. These are available in the shared folder.
+dev-samples/Fronty.mp4 Video sample #1
+dev-samples/Fronty.wav Audio corresponding to Fronty.mp4 (already synced with Fronty.mp4)
+dev-samples/Zoomy.mp4 Video sample #2
+dev-samples/Zoomy.wav Audio corresponding to Zoomy.mp4 (already synced with Zoomy.mp4)
+dev-samples/Mic.wav Audio sample
+
+These video files have timestamp displayed on this frame. Use this information for time synchronizing the videos.
+
+In the audio files, you will notice a siren sound at the beginning in the first few minutes. Use this siren for synchronizing audio with video files.
+
+Fronty.wav Siren Sound 0:1:40
+Zoomy.wav Siren Sound 0:0:50
+Fronty video starts 12:39:28
+Zoomy video starts 12:40:18

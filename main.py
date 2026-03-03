@@ -19,15 +19,77 @@ from ultralytics import YOLO
 import numpy as np
 import subprocess
 
+
+class FeedState:
+    """
+    Holds all state for a single video feed in the split-view viewport.
+
+    Redaction fields (video_chunks, etc.) are intentionally kept here
+    but left empty until a feed is selected for redaction in a future pass.
+
+    Audio fields are declared now so the structure is ready for
+    audio-based synchronization later — no logic implemented yet.
+    """
+
+    def __init__(self, feed_id: int, file_path: str):
+        # --- identity ---
+        self.feed_id = feed_id
+        self.file_path = file_path
+        self.label = os.path.basename(file_path)
+
+        # --- video capture (display-only, full file) ---
+        cap = cv2.VideoCapture(file_path)
+        if not cap.isOpened():
+            raise IOError(f"Cannot open video: {file_path}")
+        self.cap = cap
+        self.fps: float = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        self.total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.duration_s: float = self.total_frames / self.fps
+        self.current_frame_num: int = 1
+
+        # --- ui widget (assigned after grid rebuild) ---
+        self.canvas: tk.Canvas | None = None
+
+        # --- sync (offset_s populated by audio sync later) ---
+        self.offset_s: float = 0.0
+        self.offset_source: str = "unset"   # "unset" | "manual" | "audio_sync"
+
+        # --- audio (populated when audio sync is implemented) ---
+        self.audio_path = None
+        self.audio_data = None
+        self.sample_rate = None
+
+        # --- redaction (populated on demand when redaction is extended) ---
+        self.is_chunked: bool = False
+        self.video_chunks: list = []
+        self.num_of_video_chunks = None
+        self.frames_per_video_chunk = None
+        self.face_video_file_path = None
+
+    def release(self):
+        self.cap.release()
+        for chunk in self.video_chunks:
+            chunk.release()
+
+    @staticmethod
+    def fmt_time(s: float) -> str:
+        s = max(0, int(s))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+
+
 class RedactPlayer:
     def __init__(self, root):
         self.root = root
         self.root.title("Redact Player")
 
-        # video file paths
-        self.video_file_path = None
+        # video file path — sourced from feeds[0].file_path, kept as a
+        # convenience alias so redaction methods that read it still work
         self.face_video_file_path = None
-        
+
         # video
         self.video = None
         self.video_chunks = []
@@ -42,10 +104,8 @@ class RedactPlayer:
         self.frame_h = None
         self.frame_update_sleep_ms = 1
         self.total_dur = None
-        
+
         # gui attributes
-        self.lbl_video_path = None
-        self.lbl_video_path_disp_txt = "Select mp4 video file path:"
         self.play_pause_toggle = False
         self.fwd = False
         self.bwd = False
@@ -55,6 +115,10 @@ class RedactPlayer:
         # cosmetic - spacing & font
         self.pad_x, self.pad_y = 3, 3
         self.font_18I = ("Helvetica", 14, "bold", "italic")
+
+        # multi-feed split view
+        self.feeds: list[FeedState] = []   # all loaded feeds (display-only)
+        self.MAX_FEEDS = 4
 
         # widgets
         self.create_windows()
@@ -93,13 +157,19 @@ class RedactPlayer:
         self.root.grid_rowconfigure(8, weight=1)
         self.root.grid_rowconfigure(9, weight=1)
 
-        # label
-        self.lbl_video_path = tk.Label(self.root, text=self.lbl_video_path_disp_txt, bg="cadetblue2", height=1, font=self.font_18I, fg="gray7")
-        self.lbl_video_path.grid(column=0, row=0, sticky=tk.NSEW, columnspan=5, padx=self.pad_x, pady=self.pad_y)
-        
-        # Create a button that calls the choose_file_path function
-        self.btn_choose_file = tk.Button(self.root, text="Choose Video File", command=self.choose_file_path, font=self.font_18I)
-        self.btn_choose_file.grid(column=5, row=0, sticky=tk.NSEW, columnspan=1, padx=self.pad_x, pady=self.pad_y)
+        # old version title, removeable
+        self.title = tk.Label(
+            self.root, text="Redact Player",
+            bg="cadetblue2", height=1, font=self.font_18I, fg="gray7"
+        )
+        self.title.grid(column=0, row=0, sticky=tk.NSEW, columnspan=5,
+                                   padx=self.pad_x, pady=self.pad_y)
+
+        # add feed button
+        self.btn_add_feed = tk.Button(self.root, text="+ Add Feed", command=self.add_feed,
+                                      bg="DarkOliveGreen3", font=self.font_18I)
+        self.btn_add_feed.grid(column=5, row=0, sticky=tk.NSEW, columnspan=1,
+                               padx=self.pad_x, pady=self.pad_y)
         
         # frame number
         self.lbl_frame_num = tk.Label(self.root, text=f"Frame# {0}", bg="cyan3", font=self.font_18I, fg="gray7")
@@ -165,13 +235,21 @@ class RedactPlayer:
         self.jump_frame.grid_rowconfigure(0, weight=1)
         self.jump_frame.grid_columnconfigure(6, weight=1)
 
-        # canvas
-        self.img_cnvs = tk.Canvas(self.root, width=1280, height=720, bg="gray33")
-        self.img_cnvs.grid(column=0, row=1, sticky=tk.NSEW, rowspan=6, columnspan=5, padx=self.pad_x, pady=self.pad_y)
+        # viewport_frame: occupies the same grid slot as the old img_cnvs
+        # _rebuild_viewport_grid() places individual feed canvases inside here
+        self.viewport_frame = tk.Frame(self.root, bg="gray33")
+        self.viewport_frame.grid(column=0, row=1, sticky=tk.NSEW, rowspan=6, columnspan=5,
+                                  padx=self.pad_x, pady=self.pad_y)
         self.root.update_idletasks()
+
+        # img_cnvs alias: single canvas for the original redaction flow.
+        # Created inside viewport_frame; _rebuild_viewport_grid keeps it as
+        # feed[0]'s canvas when only one feed is loaded.
+        self.img_cnvs = tk.Canvas(self.viewport_frame, bg="gray33")
+        self.img_cnvs.pack(fill=tk.BOTH, expand=True)
         self.update_frame()
 
-        # bbox
+        # bbox — still bound to img_cnvs so existing redaction is unaffected
         self.bbox = None
         self.bbox_x1, self.bbox_y1 = 0, 0
         self.bbox_x2, self.bbox_y2 = 0, 0
@@ -312,28 +390,223 @@ class RedactPlayer:
         self.bbox_y1 = int(((720/2) - ((img_c_height/2) - self.bbox_y1))*(self.frame_h/720))
         self.bbox_y2 = int(((720/2) - ((img_c_height/2) - self.bbox_y2))*(self.frame_h/720))
 
-    def choose_file_path(self):
-        """
-        dialog tab: to choose input mp4 video file path
+    # ------------------------------------------------------------------
+    # Multi-feed viewport methods
+    # ------------------------------------------------------------------
 
+    def add_feed(self):
         """
-        self.video_file_path = filedialog.askopenfilename(filetypes=[("Video files", "*.mp4")], initialdir="./")
-        if len(self.video_file_path):
-            self.lbl_video_path.configure(text=self.video_file_path)
+        Open a file dialog and add a new feed to the split-view viewport.
+
+        Feed 0 is the redaction target — it will be chunked when Play is first
+        pressed. All subsequent feeds are display-only viewers.
+        Maximum MAX_FEEDS feeds allowed.
+        """
+        if len(self.feeds) >= self.MAX_FEEDS:
+            self.print_console_win(f"Maximum {self.MAX_FEEDS} feeds already loaded.")
+            return
+
+        path = filedialog.askopenfilename(
+            title="Select video file for new feed",
+            filetypes=[("Video files", "*.mp4 *.avi *.mov *.mkv")],
+            initialdir="./"
+        )
+        if not path:
+            return
+
+        try:
+            feed = FeedState(feed_id=len(self.feeds), file_path=path)
+        except IOError as e:
+            self.print_console_win(f"ERROR loading feed: {e}")
+            return
+
+        self.feeds.append(feed)
+        role = "redaction target" if feed.feed_id == 0 else "viewer"
+        self.print_console_win(
+            f"Feed {feed.feed_id + 1} loaded [{role}]: {feed.label} "
+            f"({feed.frame_w}x{feed.frame_h} @ {feed.fps:.2f}fps, "
+            f"duration {FeedState.fmt_time(feed.duration_s)})"
+        )
+        self._rebuild_viewport_grid()
+
+    def remove_feed(self, feed_id: int):
+        """
+        Remove the feed at feed_id, release its resources, rebuild the grid.
+        """
+        if not self.feeds:
+            return
+        # find and remove by feed_id
+        target = next((f for f in self.feeds if f.feed_id == feed_id), None)
+        if target is None:
+            return
+        target.release()
+        self.feeds.remove(target)
+        # re-assign feed_ids to keep them contiguous
+        for idx, feed in enumerate(self.feeds):
+            feed.feed_id = idx
+        self.print_console_win(f"Feed {feed_id + 1} removed.")
+        self._rebuild_viewport_grid()
+
+
+    def _rebuild_viewport_grid(self):
+        """
+        Tear down and recreate canvas widgets inside viewport_frame
+        to match the current number of feeds.
+
+        Layout rules:
+            0 feeds → restore original single img_cnvs (pack)
+            1 feed  → 1x1
+            2 feeds → 1x2
+            3 feeds → 2x2  (slot 3 empty)
+            4 feeds → 2x2
+
+        img_cnvs always stays as feed[0]'s canvas so the existing
+        redaction pipeline never needs to change.
+        """
+        # destroy all children of viewport_frame
+        for widget in self.viewport_frame.winfo_children():
+            widget.destroy()
+
+        # reset canvas references on all feeds
+        for feed in self.feeds:
+            feed.canvas = None
+
+        n = len(self.feeds)
+
+        if n == 0:
+            # back to the original single canvas state
+            self.img_cnvs = tk.Canvas(self.viewport_frame, bg="gray33")
+            self.img_cnvs.pack(fill=tk.BOTH, expand=True)
+            self._rebind_bbox_canvas()
+            return
+
+        # grid shape
+        if n == 1:
+            rows, cols = 1, 1
+        elif n == 2:
+            rows, cols = 1, 2
         else:
-            self.lbl_video_path.configure(text=self.lbl_video_path_disp_txt)
+            rows, cols = 2, 2
+
+        for r in range(rows):
+            self.viewport_frame.grid_rowconfigure(r, weight=1)
+        for c in range(cols):
+            self.viewport_frame.grid_columnconfigure(c, weight=1)
+
+        for idx, feed in enumerate(self.feeds):
+            r, c = divmod(idx, cols)
+
+            # thin dark border per cell
+            cell = tk.Frame(self.viewport_frame, bg="#111",
+                            highlightbackground="#444", highlightthickness=1)
+            cell.grid(row=r, column=c, sticky=tk.NSEW, padx=1, pady=1)
+            cell.grid_rowconfigure(0, weight=1)
+            cell.grid_columnconfigure(0, weight=1)
+
+            canvas = tk.Canvas(cell, bg="gray20")
+            canvas.grid(row=0, column=0, sticky=tk.NSEW)
+            feed.canvas = canvas
+
+            # label overlay at the top of each cell
+            tk.Label(cell, text=feed.label, bg="#111", fg="#aaa",
+                     font=("Helvetica", 9), anchor=tk.W
+                     ).place(x=4, y=2)
+
+            # remove button — small X in the corner of each cell
+            tk.Button(
+                cell, text="✕", font=("Helvetica", 8, "bold"),
+                bg="#c0392b", fg="white", relief=tk.FLAT, padx=2, pady=0,
+                command=lambda fid=feed.feed_id: self.remove_feed(fid)
+            ).place(relx=1.0, x=-2, y=2, anchor=tk.NE)
+
+        # feed[0]'s canvas becomes the img_cnvs alias so redaction still works
+        self.img_cnvs = self.feeds[0].canvas
+        self._rebind_bbox_canvas()
+
+    def _rebind_bbox_canvas(self):
+        """Re-attach bbox mouse bindings to whatever img_cnvs currently is."""
+        self.img_cnvs.bind("<ButtonPress-1>", self.canvas_btn_press)
+        self.img_cnvs.bind("<B1-Motion>", self.canvas_motion)
+        self.img_cnvs.bind("<ButtonRelease-1>", self.canvas_btn_release)
+
+    def _render_feeds(self, master_frame_num: int):
+        """
+        Render a frame on every loaded feed canvas at the position
+        corresponding to master_frame_num.
+
+        Each feed advances its own cv2.VideoCapture independently.
+        When audio-sync is added later, offset_s will shift the target
+        frame per feed — the structure here already supports that.
+        """
+        if not self.feeds:
+            return
+
+        # Use the primary video's fps as the master clock reference
+        master_fps = self.fps if self.fps else 30.0
+        master_time_s = master_frame_num / master_fps
+
+        for feed in self.feeds:
+            if feed.canvas is None:
+                continue
+
+            # --- compute target frame for this feed ---
+            # offset_s hook: when audio sync is implemented, offset_s will be
+            # non-zero and this calculation will automatically shift the feed.
+            local_time_s = master_time_s - feed.offset_s
+            target_frame = int(local_time_s * feed.fps)
+            target_frame = max(0, min(target_frame, feed.total_frames - 1))
+
+            # seek only if we've drifted (avoids redundant seeks during play)
+            current_pos = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
+            if abs(current_pos - target_frame) > 1:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+
+            ret, frame_bgr = feed.cap.read()
+            if not ret:
+                continue
+
+            feed.current_frame_num = target_frame + 1
+
+            # downscale to canvas size
+            cw = feed.canvas.winfo_width()
+            ch = feed.canvas.winfo_height()
+            if cw < 2 or ch < 2:
+                continue
+
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(frame_rgb)
+            pil_img = pil_img.resize((cw, ch), Image.BILINEAR)
+            tk_img = ImageTk.PhotoImage(pil_img)
+
+            feed.canvas.create_image(cw // 2, ch // 2, image=tk_img, anchor=tk.CENTER)
+            feed.canvas.image_ref = tk_img  # prevent GC
+
+    # ------------------------------------------------------------------
+    # End multi-feed viewport methods
+    # ------------------------------------------------------------------
 
     def play_pause(self):
         """
-        Play/Pause toggle
+        Play/Pause toggle.
 
+        Feed 0 is the redaction target. On first Play press it is chunked
+        exactly as the original single-video flow did, but now sourced from
+        self.feeds[0] instead of the old self.video_file_path.
+
+        If no feeds are loaded, do nothing and prompt the user.
         """
-        # open video if not opened
-        if (self.video is None) and (self.video_file_path is not None) and len(self.video_file_path):
+        if not self.feeds:
+            self.print_console_win("No feeds loaded. Use '+ Add Feed' to load a video first.")
+            return
+
+        # --- first Play on feed[0]: open video and chunk it ---
+        if self.video is None:
+            feed0 = self.feeds[0]
+
             if os.path.exists("temp_dir_face/video_face.mp4"):
                 in_video_path = "temp_dir_face/video_face.mp4"
             else:
-                in_video_path = self.video_file_path
+                in_video_path = feed0.file_path
 
             self.face_video_file_path = in_video_path
 
@@ -342,31 +615,40 @@ class RedactPlayer:
             self.frame_w = int(self.video.get(cv2.CAP_PROP_FRAME_WIDTH))
             self.frame_h = int(self.video.get(cv2.CAP_PROP_FRAME_HEIGHT))
             self.total_frames = int(self.video.get(cv2.CAP_PROP_FRAME_COUNT))
-            self.frame_update_sleep_ms = 1000.0/self.fps
-            
-            total_dur_hr, total_dur_min, total_dur_secs = self.get_disp_timestamp(self.total_frames/self.fps)
+            self.frame_update_sleep_ms = 1000.0 / self.fps
+
+            # sync feed0 metadata so _render_feeds has accurate values
+            feed0.fps = self.fps
+            feed0.total_frames = self.total_frames
+            feed0.frame_w = self.frame_w
+            feed0.frame_h = self.frame_h
+            feed0.duration_s = self.total_frames / self.fps
+
+            total_dur_hr, total_dur_min, total_dur_secs = self.get_disp_timestamp(self.total_frames / self.fps)
             self.total_dur = f"{total_dur_hr:02d}:{total_dur_min:02d}:{total_dur_secs:02d}"
 
-            self.print_console_win(f"Video: {self.video_file_path}")
+            self.print_console_win(f"Feed 1 (redaction target): {feed0.file_path}")
             self.print_console_win(f"Frame Width: {self.frame_w}")
             self.print_console_win(f"Frame Height: {self.frame_h}")
             self.print_console_win(f"FPS: {self.fps}")
             self.print_console_win(f"Total Frames#: {self.total_frames}")
             self.print_console_win(f"Duration: {self.total_dur}")
 
-            # split video into small chunks
-            self.split_video(file_path=self.video_file_path, out_dir="./temp_dir/raw", res_secs=30)
+            # chunk feed0
+            self.split_video(file_path=feed0.file_path, out_dir="./temp_dir/raw", res_secs=30)
             self.split_video(file_path=self.face_video_file_path, out_dir="./temp_dir/face", res_secs=30)
 
-            # redact folder
             shutil.copytree("./temp_dir/face", "./temp_dir/redact")
 
-            for idx in range(1, self.num_of_video_chunks+1):
+            for idx in range(1, self.num_of_video_chunks + 1):
                 self.video_chunks.append(cv2.VideoCapture(f"./temp_dir/redact/720p/video_{idx}.mp4"))
 
-            self.video.set(cv2.CAP_PROP_POS_FRAMES, 0) # set the reader pointer to the start
+            self.video.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
-        # play/pause
+            # mark feed0 as chunked and refresh the status label
+            feed0.is_chunked = True
+
+        # --- toggle play/pause ---
         if (self.video is not None) and self.video.isOpened() and (not self.play_pause_toggle):
             self.play_pause_toggle = True
         else:
@@ -410,10 +692,8 @@ class RedactPlayer:
 
             # video chuck index and frame index
             video_idx = (self.frame_num-1)//self.frames_per_video_chunk
-            # frame_idx = (self.frame_num-1)%self.frames_per_video_chunk
-            
+
             # get frame
-            # self.video_chunks[video_idx].set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame_bgr = self.video_chunks[video_idx].read()
             if ret:
                 self.lbl_frame_num.configure(text=f"Frame# {self.frame_num}")
@@ -433,6 +713,10 @@ class RedactPlayer:
 
                 # next frame number
                 self.frame_num += 1
+
+                # tick all loaded feeds to the same master position
+                self._render_feeds(self.frame_num)
+
         self.root.after(sleep_time_ms, self.update_frame)
     
     def get_disp_timestamp(self, t):
@@ -576,8 +860,13 @@ class RedactPlayer:
 
         """
         # open video
-        if (self.video_file_path is not None) and len(self.video_file_path):
-            face_video = cv2.VideoCapture(self.video_file_path)
+        if not self.feeds:
+            self.print_console_win("No feeds loaded. Add a feed before running face redaction.")
+            return
+
+        video_file_path = self.feeds[0].file_path
+        if (video_file_path is not None) and len(video_file_path):
+            face_video = cv2.VideoCapture(video_file_path)
             face_fps = face_video.get(cv2.CAP_PROP_FPS)
             face_frame_w = int(face_video.get(cv2.CAP_PROP_FRAME_WIDTH))
             face_frame_h = int(face_video.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -591,7 +880,7 @@ class RedactPlayer:
 
             self.print_console_win("---"*10)
             self.print_console_win("Redacting faces...")
-            self.print_console_win(f"Video: {self.video_file_path}")
+            self.print_console_win(f"Video: {video_file_path}")
             self.print_console_win(f"Frame Width: {face_frame_w}")
             self.print_console_win(f"Frame Height: {face_frame_h}")
             self.print_console_win(f"FPS: {face_fps}")
@@ -1051,8 +1340,12 @@ class RedactPlayer:
         Export redacted video
 
         """
+        if not self.feeds:
+            self.print_console_win("No feeds loaded. Nothing to export.")
+            return
+
         out_dir = filedialog.askdirectory(initialdir="./")
-        out_file_name = os.path.basename(self.video_file_path).split(".")[0]+"_redacted.mp4"
+        out_file_name = os.path.basename(self.feeds[0].file_path).split(".")[0] + "_redacted.mp4"
         out_file_path = os.path.join(out_dir, out_file_name)
         self.print_console_win(f"Exporting to {out_file_path}...")
 
@@ -1077,6 +1370,7 @@ if __name__ == "__main__":
     root.minsize(width=1920, height=1080)
     redact_player = RedactPlayer(root=root)
     root.mainloop()
+    print_console_win("finished exporting...")
 
     # cleanup
     if os.path.exists("temp_dir"):
