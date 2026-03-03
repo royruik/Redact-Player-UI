@@ -1370,7 +1370,6 @@ if __name__ == "__main__":
     root.minsize(width=1920, height=1080)
     redact_player = RedactPlayer(root=root)
     root.mainloop()
-    print_console_win("finished exporting...")
 
     # cleanup
     if os.path.exists("temp_dir"):
