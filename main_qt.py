@@ -358,6 +358,7 @@ class FeedCanvas(QLabel):
     Supports mouse-drag bbox selection (feed_id == 0 only).
     """
     bboxSelected = pyqtSignal(int, int, int, int)  # x1,y1,x2,y2 in frame coords
+    removeRequested = pyqtSignal(int)               # feed_id
 
     def __init__(self, feed: FeedState, is_primary: bool = False, parent=None):
         super().__init__(parent)
@@ -377,6 +378,17 @@ class FeedCanvas(QLabel):
         # keep last pixmap for repaint
         self._last_pixmap: QPixmap | None = None
 
+        # ✕ remove button — top-right corner, shown on hover
+        self._remove_btn = QPushButton("✕", self)
+        self._remove_btn.setFixedSize(22, 22)
+        self._remove_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,60,60,0.85); color: white; "
+            "border: none; border-radius: 11px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background: rgba(255,60,60,1.0); }"
+        )
+        self._remove_btn.hide()
+        self._remove_btn.clicked.connect(lambda: self.removeRequested.emit(self.feed.feed_id))
+
         # placeholder text
         self.setText(f"Feed {feed.feed_id + 1}\n{feed.label}")
         self.setStyleSheet("color: #333; font-size: 14px;")
@@ -394,6 +406,16 @@ class FeedCanvas(QLabel):
         self._last_pixmap = px
         self.update()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._remove_btn.move(self.width() - 28, 6)
+
+    def enterEvent(self, event):
+        self._remove_btn.show()
+
+    def leaveEvent(self, event):
+        self._remove_btn.hide()
+
     def paintEvent(self, event):
         painter = QPainter(self)
         if self._last_pixmap:
@@ -402,23 +424,27 @@ class FeedCanvas(QLabel):
             y = (self.height() - self._last_pixmap.height()) // 2
             painter.drawPixmap(x, y, self._last_pixmap)
 
+            # ── text overlay helper: draw shadow then bright text ──
+            def draw_text_with_shadow(painter, x, y, text, color, font_size=9):
+                painter.setFont(QFont("Courier New", font_size, QFont.Weight.Bold))
+                painter.setPen(QColor(0, 0, 0, 180))   # shadow
+                painter.drawText(x+1, y+1, text)
+                painter.setPen(QColor(color))
+                painter.drawText(x, y, text)
+
             # feed label overlay (top-left)
-            painter.setPen(QColor(255, 255, 255, 100))
-            painter.setFont(QFont("Courier New", 8))
             color = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"][self.feed.feed_id % 4]
-            painter.setPen(QColor(color))
-            painter.drawText(8, 18, f"  {self.feed.label}")
+            draw_text_with_shadow(painter, 8, 18, self.feed.label, color)
 
             # timestamp overlay (bottom-right)
-            painter.setPen(QColor(255, 255, 255, 60))
             ts = FeedState.fmt_time(self.feed.current_frame_num / max(self.feed.fps, 1))
             tot = FeedState.fmt_time(self.feed.duration_s)
-            painter.drawText(self.width() - 120, self.height() - 8, f"{ts} / {tot}")
+            ts_text = f"{ts} / {tot}"
+            draw_text_with_shadow(painter, self.width() - 140, self.height() - 10, ts_text, "#ffffff")
 
             # primary badge
             if self.is_primary:
-                painter.setPen(QColor(232, 255, 71, 180))
-                painter.drawText(self.width() - 70, 18, "PRIMARY")
+                draw_text_with_shadow(painter, self.width() - 72, 18, "PRIMARY", "#e8ff47")
 
             # bbox overlay
             if self._bbox_rect:
@@ -508,9 +534,10 @@ class RedactPlayerQt(QMainWindow):
         self._build_ui()
         self.setStyleSheet(QSS)
 
-        # playback timer
+        # playback timer — ticks at 30fps; actual frame advance is time-based
+        # so speed accuracy doesn't depend on tick rate
         self._timer = QTimer(self)
-        self._timer.setInterval(16)   # ~60 fps tick
+        self._timer.setInterval(33)   # ~30fps tick is enough for 10fps video
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
 
@@ -621,11 +648,11 @@ class RedactPlayerQt(QMainWindow):
             ctrl_lay.addWidget(b)
             return b
 
-        ctrl("◀◀", self.prev_frame_fn)
+        ctrl("◀◀", self.skip_backward_fn)
         ctrl("◀", self.prev_frame_fn)
         self.btn_play = ctrl("▶", self.play_pause, main=True)
         ctrl("▶", self.next_frame_fn)
-        ctrl("▶▶", self.next_frame_fn)
+        ctrl("▶▶", self.skip_forward_fn)
 
         ctrl_lay.addSpacing(6)
 
@@ -973,9 +1000,8 @@ class RedactPlayerQt(QMainWindow):
             chip = QPushButton(f"● {feed.label}")
             chip.setObjectName("feedChipActive" if feed.feed_id == 0 else "feedChip")
             chip.setStyleSheet(f"color: {color};" if feed.feed_id == 0 else "")
-            fid = feed.feed_id
-            chip.clicked.connect(lambda checked, f=fid: self.remove_feed(f))
-            chip.setToolTip("Click to remove")
+            chip.setToolTip(f"Feed {feed.feed_id + 1} — use ✕ on the video panel to remove")
+            chip.setCursor(Qt.CursorShape.ArrowCursor)
             self.feed_chips_layout.addWidget(chip)
 
     def _rebuild_viewport(self):
@@ -1004,6 +1030,7 @@ class RedactPlayerQt(QMainWindow):
             r, c = divmod(idx, cols)
             canvas = FeedCanvas(feed, is_primary=(idx == 0))
             canvas.bboxSelected.connect(self._on_bbox_selected)
+            canvas.removeRequested.connect(self.remove_feed)
             self.viewport_layout.addWidget(canvas, r, c)
             self.feed_canvases.append(canvas)
 
@@ -1077,6 +1104,12 @@ class RedactPlayerQt(QMainWindow):
 
         self.log(f"Primary: {feed0.label}  {self.frame_w}×{self.frame_h} @ {self.fps:.2f}fps  {self.total_dur}")
 
+        # Ensure temp_dir structure exists for redaction pipeline
+        for d in ["./temp_dir/raw/720p", "./temp_dir/raw/4K",
+                  "./temp_dir/face/720p", "./temp_dir/face/4K",
+                  "./temp_dir/redact/720p", "./temp_dir/redact/4K"]:
+            os.makedirs(d, exist_ok=True)
+
     def _on_tick(self):
         if not self.is_playing or not self.feeds:
             return
@@ -1085,9 +1118,10 @@ class RedactPlayerQt(QMainWindow):
         elapsed = now - self._last_tick
         self._last_tick = now
 
-        speed_map = {"0.25×": 0.25, "0.5×": 0.5, "1×": 1.0, "2×": 2.0, "3×": 3.0}
-        spd = speed_map.get(self.speed_box.currentText(), 1.0)
-        advance_frames = elapsed * self.fps * spd
+        # Clamp elapsed time — prevents huge jumps after UI freeze or slow OCR scan
+        elapsed = min(elapsed, 0.1)
+
+        advance_frames = elapsed * self.fps * self.playback_speed
 
         self.frame_num = int(self.frame_num + advance_frames)
         if self.frame_num >= self.total_frames:
@@ -1151,55 +1185,91 @@ class RedactPlayerQt(QMainWindow):
     def _on_speed_change(self, val):
         speed_map = {"0.25×": 0.25, "0.5×": 0.5, "1×": 1.0, "2×": 2.0, "3×": 3.0}
         self.playback_speed = speed_map.get(val, 1.0)
+        self.log(f"Speed set to {self.playback_speed}×")
+        # Reset last tick so speed change doesn't cause a frame jump
+        self._last_tick = time.time()
 
     # ── frame stepping ──
 
     def next_frame_fn(self):
-        if not self.video_chunks:
+        if not self.feeds:
             return
         self.is_playing = False
         self.btn_play.setText("▶")
-        self.frame_num = min(self.frame_num + 1, self.total_frames)
+        self.frame_num = min(self.frame_num + 1, self.total_frames - 1)
         self._render_current_frame()
 
     def prev_frame_fn(self):
-        if not self.video_chunks:
+        if not self.feeds:
             return
         self.is_playing = False
         self.btn_play.setText("▶")
-        self.frame_num = max(1, self.frame_num - 1)
-        video_idx = (self.frame_num - 1) // self.frames_per_video_chunk
-        frame_idx = (self.frame_num - 1) % self.frames_per_video_chunk
-        self.video_chunks[video_idx].set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        self.frame_num = max(0, self.frame_num - 1)
+        self._render_current_frame()
+
+    def skip_forward_fn(self):
+        """Skip forward 10 seconds."""
+        if not self.feeds:
+            return
+        self.is_playing = False
+        self.btn_play.setText("▶")
+        skip = int(10 * (self.fps or 10))
+        self.frame_num = min(self.frame_num + skip, self.total_frames - 1)
+        self._render_current_frame()
+
+    def skip_backward_fn(self):
+        """Skip backward 10 seconds."""
+        if not self.feeds:
+            return
+        self.is_playing = False
+        self.btn_play.setText("▶")
+        skip = int(10 * (self.fps or 10))
+        self.frame_num = max(0, self.frame_num - skip)
         self._render_current_frame()
 
     def _render_current_frame(self):
-        if not self.video_chunks:
+        """Seek all feed caps to the correct frame and render one frame."""
+        if not self.feeds:
             return
-        video_idx = (self.frame_num - 1) // self.frames_per_video_chunk
-        if video_idx >= len(self.video_chunks):
-            return
-        ret, frame = self.video_chunks[video_idx].read()
+        fps = self.fps or 30.0
+
+        # Primary feed
+        feed0 = self.feeds[0]
+        feed0.cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num)
+        ret, frame = feed0.cap.read()
         if ret and self.feed_canvases:
             self.feed_canvases[0].display_frame(frame)
-        curr_ts = FeedState.fmt_time(self.frame_num / max(self.fps or 30, 1))
+            feed0.current_frame_num = self.frame_num
+
+        # Secondary feeds — apply offset
+        master_time_s = self.frame_num / fps
+        for i, feed in enumerate(self.feeds[1:], 1):
+            local_s = master_time_s - feed.offset_s
+            target = max(0, min(int(local_s * feed.fps), feed.total_frames - 1))
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+            ret2, frame2 = feed.cap.read()
+            if ret2 and i < len(self.feed_canvases):
+                self.feed_canvases[i].display_frame(frame2)
+                feed.current_frame_num = target
+
+        # Update scrubber and time label
+        self.scrubber.blockSignals(True)
+        self.scrubber.setValue(self.frame_num)
+        self.scrubber.blockSignals(False)
+        curr_ts = FeedState.fmt_time(self.frame_num / fps)
         self.lbl_time.setText(f"{curr_ts} / {self.total_dur}")
 
     # ── jump ──
 
     def jump_fn(self):
-        if not self.video_chunks:
-            self.log("Load and play a video first.")
+        if not self.feeds:
+            self.log("Load a video first.")
             return
+        if self.video is None:
+            self._init_primary_feed_simple()
         h, m, s = self.spin_hh.value(), self.spin_mm.value(), self.spin_ss.value()
-        target = int((h * 3600 + m * 60 + s) * self.fps)
-        target = max(1, min(target, self.total_frames))
-        self.frame_num = target
-        video_idx = (target - 1) // self.frames_per_video_chunk
-        frame_idx = (target - 1) % self.frames_per_video_chunk
-        self.video_chunks[video_idx].set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-        for i in range(video_idx + 1, len(self.video_chunks)):
-            self.video_chunks[i].set(cv2.CAP_PROP_POS_FRAMES, 0)
+        target = int((h * 3600 + m * 60 + s) * (self.fps or 30))
+        self.frame_num = max(0, min(target, self.total_frames - 1))
         self._render_current_frame()
         self.log(f"Jumped to {h:02d}:{m:02d}:{s:02d}")
 
