@@ -45,6 +45,45 @@ from OpenGL.GL import (
 )
 
 
+
+# ---------------------------------------------------------------------------
+# ffmpeg auto-download (Windows only) — runs once at startup
+# ---------------------------------------------------------------------------
+_FFMPEG_PATH: str | None = None
+
+def _ensure_ffmpeg():
+    global _FFMPEG_PATH
+    import shutil as _sh, urllib.request, zipfile, tempfile
+    if _sh.which("ffmpeg"):
+        _FFMPEG_PATH = _sh.which("ffmpeg"); return
+    sd = os.path.dirname(os.path.abspath(__file__))
+    for c in [os.path.join(sd,"ffmpeg","bin","ffmpeg.exe"),
+              os.path.join(sd,"ffmpeg.exe"),
+              r"C:\ffmpeg\bin\ffmpeg.exe"]:
+        if os.path.isfile(c): _FFMPEG_PATH = c; return
+    if sys.platform != "win32": return
+    url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    print("[ffmpeg] Not found — downloading...")
+    try:
+        tmp = os.path.join(tempfile.gettempdir(), "ffmpeg_dl.zip")
+        def _prog(b,bs,tot):
+            if tot>0: print(f"\r  {min(100,b*bs*100//tot)}%", end="", flush=True)
+        urllib.request.urlretrieve(url, tmp, _prog); print()
+        with zipfile.ZipFile(tmp,"r") as zf:
+            exes = [m for m in zf.namelist() if m.endswith("bin/ffmpeg.exe")]
+            if not exes: return
+            bin_dir = os.path.join(sd,"ffmpeg","bin")
+            os.makedirs(bin_dir,exist_ok=True)
+            with zf.open(exes[0]) as src, open(os.path.join(bin_dir,"ffmpeg.exe"),"wb") as dst:
+                dst.write(src.read())
+        os.remove(tmp)
+        _FFMPEG_PATH = os.path.join(bin_dir,"ffmpeg.exe")
+        print(f"[ffmpeg] Ready: {_FFMPEG_PATH}")
+    except Exception as e:
+        print(f"[ffmpeg] Download failed: {e}. Place ffmpeg.exe next to main_qt.py.")
+
+_ensure_ffmpeg()
+
 # ---------------------------------------------------------------------------
 # FeedState  (ported from main.py unchanged)
 # ---------------------------------------------------------------------------
@@ -93,6 +132,12 @@ class FeedState:
         self.num_of_video_chunks  = None
         self.frames_per_video_chunk = None
         self.face_video_file_path = None
+
+        # sync / crop (set by manual sync workflow)
+        self.sync_frame:       int   = 0    # frame chosen as sync point
+        self.crop_start_frame: int   = 0    # playback start after crop
+        self.crop_end_frame:   int   = -1   # playback end (-1 = total_frames)
+        self.is_cropped:       bool  = False
 
     def release(self):
         self.cap.release()
@@ -149,6 +194,7 @@ QPushButton#tabActive {
 }
 
 QLabel#sectionTitle { color: #44445a; font-size: 9px; letter-spacing: 2px; }
+QScrollArea, QScrollArea > QWidget > QWidget { background: #0d0d11; border: none; }
 
 QLineEdit, QSpinBox, QDoubleSpinBox {
     background: #18181e; border: 1px solid #2a2a35; border-radius: 5px;
@@ -305,8 +351,11 @@ class FeedCanvas(QOpenGLWidget):
       bboxSelected signal       — emitted on mouse drag release (primary only)
       removeRequested signal    — emitted when ✕ button clicked
     """
-    bboxSelected    = pyqtSignal(int, int, int, int)
-    removeRequested = pyqtSignal(int)
+    bboxSelected       = pyqtSignal(int, int, int, int)
+    removeRequested    = pyqtSignal(int)
+    scrubRequested     = pyqtSignal(int, int)   # feed_id, frame
+    syncMarkRequested  = pyqtSignal(int)        # feed_id
+    exportRequested    = pyqtSignal(int)
 
     def __init__(self, feed: FeedState, is_primary: bool = False, parent=None):
         super().__init__(parent)
@@ -332,24 +381,126 @@ class FeedCanvas(QOpenGLWidget):
         self._drag_start: QPoint | None = None
         self._bbox_rect:  QRect  | None = None
 
-        # hover ✕ remove button (plain widget child, drawn by Qt)
+        # ✕ remove button
         self._remove_btn = QPushButton("✕", self)
         self._remove_btn.setFixedSize(22, 22)
         self._remove_btn.setStyleSheet(
-            "QPushButton { background: rgba(255,60,60,0.85); color: white; "
-            "border: none; border-radius: 11px; font-size: 11px; font-weight: bold; }"
-            "QPushButton:hover { background: rgba(255,60,60,1.0); }"
-        )
+            "QPushButton{background:rgba(255,60,60,0.85);color:white;"
+            "border:none;border-radius:11px;font-size:11px;font-weight:bold;}"
+            "QPushButton:hover{background:rgba(255,60,60,1.0);}")
         self._remove_btn.hide()
         self._remove_btn.clicked.connect(
             lambda: self.removeRequested.emit(self.feed.feed_id))
 
+        # ── per-feed playback bar (always visible at bottom) ─────────────
+        # Structure: [◀] [scrubber] [▶] [◎sync] [↑export]
+        self._feed_bar = QWidget(self)
+        self._feed_bar.setObjectName("feedBar")
+        self._feed_bar.setStyleSheet(
+            "#feedBar{background:rgba(8,8,14,0.82);}")
+        fbl = QHBoxLayout(self._feed_bar)
+        fbl.setContentsMargins(5,2,5,2); fbl.setSpacing(3)
+
+        def _fbtn(txt, tip=""):
+            b = QPushButton(txt); b.setFixedSize(22,22)
+            b.setToolTip(tip)
+            b.setStyleSheet(
+                "QPushButton{background:#1a1a24;color:#aaa;border:none;"
+                "border-radius:3px;font-size:11px;}"
+                "QPushButton:hover{background:#2e2e42;color:#fff;}")
+            return b
+
+        self._btn_prev = _fbtn("◀","Previous frame")
+        self._btn_prev.clicked.connect(
+            lambda: self.scrubRequested.emit(self.feed.feed_id,
+                max(self.feed.crop_start_frame, self.feed.current_frame_num-1)))
+
+        self._feed_scrubber = QSlider(Qt.Orientation.Horizontal)
+        self._feed_scrubber.setRange(0, max(1, feed.total_frames-1))
+        self._feed_scrubber.setValue(0)
+        self._feed_scrubber.setStyleSheet(
+            "QSlider::groove:horizontal{background:#252530;height:3px;border-radius:2px;}"
+            "QSlider::sub-page:horizontal{background:#47d4ff;height:3px;border-radius:2px;}"
+            "QSlider::handle:horizontal{background:#47d4ff;width:9px;height:9px;"
+            "margin:-3px 0;border-radius:5px;}"
+            # sync marker coloured region injected via update_bar()
+        )
+        self._feed_scrubber.sliderMoved.connect(
+            lambda v: self.scrubRequested.emit(self.feed.feed_id, v))
+
+        self._btn_next = _fbtn("▶","Next frame")
+        self._btn_next.clicked.connect(
+            lambda: self.scrubRequested.emit(self.feed.feed_id,
+                min(self._eff_end()-1, self.feed.current_frame_num+1)))
+
+        self._lbl_pos = QLabel("0")
+        self._lbl_pos.setStyleSheet(
+            "color:#888;font-size:8pt;font-family:'Courier New';min-width:38px;")
+        self._lbl_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._btn_sync = _fbtn("◎","Mark sync point for this feed")
+        self._btn_sync.setStyleSheet(
+            "QPushButton{background:#1a1a24;color:#e8ff47;border:1px solid #3a3a20;"
+            "border-radius:3px;font-size:11px;}"
+            "QPushButton:hover{background:#2a2a10;color:#e8ff47;}")
+        self._btn_sync.clicked.connect(
+            lambda: self.syncMarkRequested.emit(self.feed.feed_id))
+
+        self._btn_export = _fbtn("↑","Export this feed")
+        self._btn_export.setStyleSheet(
+            "QPushButton{background:rgba(232,255,71,.12);color:#e8ff47;"
+            "border:1px solid rgba(232,255,71,.35);border-radius:3px;font-size:11px;}"
+            "QPushButton:hover{background:rgba(232,255,71,.25);}")
+        self._btn_export.clicked.connect(
+            lambda: self.exportRequested.emit(self.feed.feed_id))
+
+        fbl.addWidget(self._btn_prev)
+        fbl.addWidget(self._feed_scrubber, stretch=1)
+        fbl.addWidget(self._btn_next)
+        fbl.addWidget(self._lbl_pos)
+        fbl.addWidget(self._btn_sync)
+        fbl.addWidget(self._btn_export)
+        self._feed_bar.setFixedHeight(28)
+
+
     # ── public API ────────────────────────────────────────────────────────────
 
     def display_frame(self, frame_bgr: np.ndarray):
-        """Drop in the next BGR frame; triggers a GL repaint."""
         self._pending_frame = frame_bgr
-        self.update()   # schedules paintGL()
+        self.update()
+        self._update_feed_bar()
+
+    def _eff_end(self):
+        """Effective last frame (respects crop)."""
+        if self.feed.crop_end_frame > 0:
+            return self.feed.crop_end_frame
+        return self.feed.total_frames
+
+    def _update_feed_bar(self):
+        fn  = self.feed.current_frame_num
+        ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
+        self._lbl_pos.setText(ts)
+        # update scrubber range to reflect current crop
+        start = self.feed.crop_start_frame
+        end   = self._eff_end()
+        self._feed_scrubber.blockSignals(True)
+        self._feed_scrubber.setRange(start, max(start+1, end-1))
+        self._feed_scrubber.setValue(fn)
+        self._feed_scrubber.blockSignals(False)
+        # colour the sync-point marker in the stylesheet
+        if self.feed.sync_frame > 0 and end > start:
+            pct = int((self.feed.sync_frame - start) / max(end-start,1) * 100)
+            self._feed_scrubber.setStyleSheet(
+                "QSlider::groove:horizontal{background:#252530;height:3px;border-radius:2px;}"
+                f"QSlider::sub-page:horizontal{{background:qlineargradient("
+                f"x1:0,y1:0,x2:1,y2:0,"
+                f"stop:0 #47d4ff,stop:{pct/100:.3f} #47d4ff,"
+                f"stop:{pct/100+0.001:.3f} #e8ff47,stop:1 #e8ff47);"
+                "height:3px;border-radius:2px;}"
+                "QSlider::handle:horizontal{background:#d8d8e8;width:9px;height:9px;"
+                "margin:-3px 0;border-radius:5px;}")
+        self._feed_bar.update()
+
 
     # ── GL lifecycle ─────────────────────────────────────────────────────────
 
@@ -527,10 +678,14 @@ class FeedCanvas(QOpenGLWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._remove_btn.move(self.width() - 28, 6)
+        self._remove_btn.move(self.width()-28, 6)
+        self._feed_bar.setGeometry(0, self.height()-28, self.width(), 28)
 
     def enterEvent(self, event): self._remove_btn.show()
     def leaveEvent(self, event): self._remove_btn.hide()
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._feed_bar.raise_()  # always on top
 
     def mousePressEvent(self, event):
         if self.is_primary and event.button() == Qt.MouseButton.LeftButton:
@@ -744,7 +899,7 @@ class RedactPlayerQt(QMainWindow):
         return bar
 
     def _build_right_panel(self):
-        panel = QWidget(); panel.setObjectName("rightPanel"); panel.setFixedWidth(265)
+        panel = QWidget(); panel.setObjectName("rightPanel"); panel.setFixedWidth(310)
         pl    = QVBoxLayout(panel)
         pl.setContentsMargins(0, 0, 0, 0); pl.setSpacing(0)
 
@@ -850,33 +1005,75 @@ class RedactPlayerQt(QMainWindow):
         self.tab_stack.addWidget(w)
 
     def _build_sync_tab(self):
+        from PyQt6.QtWidgets import QScrollArea
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea{border:none;background:#0d0d11;}")
         w = QWidget(); lay = QVBoxLayout(w)
-        lay.setContentsMargins(12, 12, 12, 12); lay.setSpacing(8)
+        lay.setContentsMargins(12,12,12,12); lay.setSpacing(8)
+        scroll.setWidget(w)
 
-        lay.addWidget(self._section_title("Feed Offsets"))
-        info = QLabel("Adjust per-feed offsets (seconds) for timestamp synchronization.")
-        info.setWordWrap(True); info.setStyleSheet("color: #555; font-size: 11px;")
-        lay.addWidget(info)
+        # Manual Sync
+        lay.addWidget(self._section_title("Manual Sync"))
+        i1 = QLabel(
+            "Scrub each video independently using its own playback bar. "
+            "Press ◎ on each video to mark its sync frame. "
+            "Then press SET SYNC POINT — this aligns all videos and "
+            "immediately crops the viewport to the synced range.")
+        i1.setWordWrap(True); i1.setStyleSheet("color:#555;font-size:10px;")
+        lay.addWidget(i1)
 
+        self._sync_status_layout = QVBoxLayout()
+        self._sync_status_layout.setSpacing(3)
+        lay.addLayout(self._sync_status_layout)
+
+        btn_set = QPushButton("◎  SET SYNC POINT")
+        btn_set.setObjectName("btnPrimary")
+        btn_set.clicked.connect(self._set_sync_point)
+        lay.addWidget(btn_set)
+
+        self._sync_result_lbl = QLabel("")
+        self._sync_result_lbl.setWordWrap(True)
+        self._sync_result_lbl.setStyleSheet("color:#47d4ff;font-size:10px;")
+        lay.addWidget(self._sync_result_lbl)
+
+        lay.addWidget(self._divider())
+
+        # Crop info
+        lay.addWidget(self._section_title("Crop Range"))
+        self._crop_preview_lbl = QLabel("No sync point set.")
+        self._crop_preview_lbl.setWordWrap(True)
+        self._crop_preview_lbl.setStyleSheet("color:#888;font-size:10px;")
+        lay.addWidget(self._crop_preview_lbl)
+
+        btn_reset_crop = QPushButton("↺  RESET CROP")
+        btn_reset_crop.setObjectName("btnSecondary")
+        btn_reset_crop.clicked.connect(self._reset_crop)
+        lay.addWidget(btn_reset_crop)
+
+        btn_export_all = QPushButton("✂  EXPORT CROPPED VIDEOS")
+        btn_export_all.setObjectName("btnPrimary")
+        btn_export_all.clicked.connect(self._export_all_cropped)
+        lay.addWidget(btn_export_all)
+
+        lay.addWidget(self._divider())
+
+        # Auto-Sync OCR
+        lay.addWidget(self._section_title("Auto-Sync (OCR Timestamp)"))
         self.offset_form_layout = QVBoxLayout()
         self.offset_form_layout.setSpacing(6)
         lay.addLayout(self.offset_form_layout)
         self._offset_spins: list[QDoubleSpinBox] = []
-
-        lay.addWidget(self._divider())
-
         btn_auto = QPushButton("⟳  AUTO-SYNC (TIMESTAMP)")
         btn_auto.setObjectName("btnPrimary")
         btn_auto.clicked.connect(self._auto_sync)
         lay.addWidget(btn_auto)
-
         btn_apply = QPushButton("✓  APPLY OFFSETS")
         btn_apply.setObjectName("btnSecondary")
         btn_apply.clicked.connect(self._apply_offsets)
         lay.addWidget(btn_apply)
         lay.addStretch()
 
-        self.tab_stack.addWidget(w)
+        self.tab_stack.addWidget(scroll)
 
     def _build_log_tab(self):
         w = QWidget(); lay = QVBoxLayout(w)
@@ -1074,6 +1271,9 @@ class RedactPlayerQt(QMainWindow):
             canvas = FeedCanvas(feed, is_primary=(idx == 0))
             canvas.bboxSelected.connect(self._on_bbox_selected)
             canvas.removeRequested.connect(self.remove_feed)
+            canvas.scrubRequested.connect(self._on_feed_scrub)
+            canvas.syncMarkRequested.connect(self._on_feed_sync_mark)
+            canvas.exportRequested.connect(self._export_feed)
             self.viewport_layout.addWidget(canvas, r, c)
             self.feed_canvases.append(canvas)
 
@@ -1094,6 +1294,7 @@ class RedactPlayerQt(QMainWindow):
             self.feed_chips_layout.addWidget(chip)
 
     def _rebuild_sync_offsets(self):
+        if hasattr(self,"_sync_status_layout"): self._refresh_sync_panel()
         while self.offset_form_layout.count():
             item = self.offset_form_layout.takeAt(0)
             if item.widget():
@@ -1104,7 +1305,8 @@ class RedactPlayerQt(QMainWindow):
         for feed in self.feeds:
             row   = QHBoxLayout()
             color = colors[feed.feed_id % 4]
-            lbl   = QLabel(f"<span style='color:{color}'>●</span> {feed.label}")
+            _sl = feed.label if len(feed.label)<=20 else feed.label[:18]+'...'
+            lbl   = QLabel(f"<span style='color:{color}'>&#9679;</span> {_sl}")
             lbl.setTextFormat(Qt.TextFormat.RichText)
             row.addWidget(lbl, stretch=1)
             spin = QDoubleSpinBox()
@@ -1231,14 +1433,20 @@ class RedactPlayerQt(QMainWindow):
         self._last_tick = now
 
         self.master_pos_s += elapsed * spd
-        total_dur_s = self.total_frames / fps
 
-        if self.master_pos_s >= total_dur_s:
-            self.master_pos_s = total_dur_s
+        # Use crop range for primary feed if set
+        feed0      = self.feeds[0] if self.feeds else None
+        crop_start = (feed0.crop_start_frame if feed0 and feed0.is_cropped else 0)
+        crop_end   = (feed0.crop_end_frame   if feed0 and feed0.is_cropped and feed0.crop_end_frame>0
+                      else self.total_frames)
+        crop_dur_s = (crop_end - crop_start) / fps
+
+        if self.master_pos_s >= crop_dur_s:
+            self.master_pos_s = crop_dur_s
             self.is_playing   = False
             self.btn_play.setText("▶")
 
-        new_frame_num = max(1, int(self.master_pos_s * fps) + 1)
+        new_frame_num = max(crop_start+1, int(self.master_pos_s * fps) + crop_start + 1)
 
         # Only decode and display when the target frame has actually changed.
         # Without this guard, a 60fps timer reading a 10fps video calls cap.read()
@@ -1270,8 +1478,10 @@ class RedactPlayerQt(QMainWindow):
 
             # ── secondary feeds ────────────────────────────────────────
             for i, feed in enumerate(self.feeds[1:], 1):
-                local_s      = self.master_pos_s - feed.offset_s
-                target_frame = max(0, min(int(local_s * feed.fps), feed.total_frames - 1))
+                local_s      = self.master_pos_s  # offset already baked in via crop_start
+                s_start      = feed.crop_start_frame if feed.is_cropped else 0
+                target_frame = max(s_start, min(int(local_s * feed.fps) + s_start,
+                                               feed.total_frames - 1))
                 cur          = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
                 if abs(cur - target_frame) > 1:
                     feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
@@ -1738,22 +1948,239 @@ class RedactPlayerQt(QMainWindow):
     # ------------------------------------------------------------------ #
 
     def export_fn(self):
-        if not self.feeds:
-            self.log("No feeds loaded."); return
-        if not self.num_of_video_chunks:
-            self.log("No chunks available. Run a redaction first."); return
-        out_dir = QFileDialog.getExistingDirectory(self, "Select output folder", "./")
+        """Top-bar export."""
+        if not self.feeds: self.log("No feeds loaded."); return
+        if len(self.feeds) == 1:
+            self._export_feed(0)
+        else:
+            from PyQt6.QtWidgets import QInputDialog
+            names = [f"Feed {f.feed_id+1}: {f.label}" for f in self.feeds]
+            choice, ok = QInputDialog.getItem(self,"Export","Select feed:",names,0,False)
+            if not ok: return
+            self._export_feed(self.feeds[names.index(choice)].feed_id)
+
+    # ── Per-feed scrub / sync-mark ──────────────────────────────────────────
+
+    def _on_feed_scrub(self, feed_id: int, frame: int):
+        """Seek one feed to a specific frame without touching master clock."""
+        feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
+        if not feed: return
+        self.is_playing = False; self.btn_play.setText("▶")
+        frame = max(feed.crop_start_frame, min(frame, self._feed_eff_end(feed)-1))
+        feed.current_frame_num = frame
+        feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+        ret, img = feed.cap.read()
+        if ret and feed_id < len(self.feed_canvases):
+            self.feed_canvases[feed_id].display_frame(img)
+        if hasattr(self,"_sync_status_layout"): self._refresh_sync_panel()
+
+    def _on_feed_sync_mark(self, feed_id: int):
+        """Mark this feed's current frame as its sync point."""
+        feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
+        if not feed: return
+        feed.sync_frame = feed.current_frame_num
+        ts = FeedState.fmt_time(feed.sync_frame / max(feed.fps,1))
+        self.log(f"Feed {feed_id+1} sync marked: frame {feed.sync_frame} ({ts})")
+        if feed_id < len(self.feed_canvases):
+            self.feed_canvases[feed_id]._update_feed_bar()
+        if hasattr(self,"_sync_status_layout"): self._refresh_sync_panel()
+
+    def _feed_eff_end(self, feed):
+        if feed.crop_end_frame > 0: return feed.crop_end_frame
+        return feed.total_frames
+
+    def _set_sync_point(self):
+        """Align all feeds at their marked sync frames and apply crop to viewport."""
+        if not self.feeds: self.log("No feeds."); return
+        # Use current frame if not explicitly marked
+        for feed in self.feeds:
+            if feed.sync_frame == 0:
+                feed.sync_frame = feed.current_frame_num
+
+        ref_s = self.feeds[0].sync_frame / max(self.feeds[0].fps,1)
+        for feed in self.feeds:
+            feed.offset_s = feed.sync_frame / max(feed.fps,1) - ref_s
+
+        # Compute shared duration from each feed's sync point to its end
+        min_dur_s = min(
+            (feed.total_frames - feed.sync_frame) / max(feed.fps,1)
+            for feed in self.feeds)
+
+        # Apply crop to each feed's viewport range immediately
+        for feed in self.feeds:
+            feed.crop_start_frame = feed.sync_frame
+            feed.crop_end_frame   = feed.sync_frame + int(min_dur_s * feed.fps)
+            feed.is_cropped       = True
+
+        # Reset playback to start of cropped range
+        self.master_pos_s = 0.0
+        self.frame_num    = max(1, self.feeds[0].crop_start_frame)
+        fps0 = self.feeds[0].fps
+        crop_frames = self.feeds[0].crop_end_frame - self.feeds[0].crop_start_frame
+        self.scrubber.setRange(self.feeds[0].crop_start_frame,
+                               self.feeds[0].crop_end_frame)
+        self.scrubber.setValue(self.feeds[0].crop_start_frame)
+        self.lbl_time.setText(
+            f"00:00:00 / {FeedState.fmt_time(min_dur_s)}")
+
+        # Seek all feeds to their crop start and show the first cropped frame
+        for i, feed in enumerate(self.feeds):
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
+            ret, img = feed.cap.read()
+            if ret and i < len(self.feed_canvases):
+                self.feed_canvases[i].display_frame(img)
+                self.feed_canvases[i]._update_feed_bar()
+
+        lines = [f"F{f.feed_id+1}:{f.offset_s:+.2f}s" for f in self.feeds]
+        self._sync_result_lbl.setText(
+            f"Synced. Duration: {min_dur_s:.1f}s  |  " + "  ".join(lines))
+        self._update_crop_preview()
+        self._rebuild_sync_offsets()
+        self._refresh_sync_panel()
+        self.log(f"Sync applied. Viewport cropped to {min_dur_s:.1f}s per feed.")
+        self._switch_tab("SYNC")
+
+    def _reset_crop(self):
+        """Remove crop — restore full video range in viewport."""
+        for feed in self.feeds:
+            feed.crop_start_frame = 0
+            feed.crop_end_frame   = -1
+            feed.sync_frame       = 0
+            feed.is_cropped       = False
+        if self.feeds:
+            feed0 = self.feeds[0]
+            self.scrubber.setRange(0, feed0.total_frames)
+            self.lbl_time.setText(f"00:00:00 / {FeedState.fmt_time(feed0.duration_s)}")
+        for i, canvas in enumerate(self.feed_canvases):
+            canvas._update_feed_bar()
+        self._crop_preview_lbl.setText("Crop reset.")
+        self._sync_result_lbl.setText("")
+        self.log("Crop reset — full video range restored.")
+
+    def _refresh_sync_panel(self):
+        if not hasattr(self,"_sync_status_layout"): return
+        while self._sync_status_layout.count():
+            item = self._sync_status_layout.takeAt(0)
+            if item.widget(): item.widget().deleteLater()
+        colors = ["#e8ff47","#47d4ff","#ff8c47","#bf47ff"]
+        for feed in self.feeds:
+            fn    = feed.current_frame_num
+            ts    = FeedState.fmt_time(fn/max(feed.fps,1))
+            col   = colors[feed.feed_id%4]
+            short = feed.label if len(feed.label)<=26 else feed.label[:24]+"..."
+            sync_info = (f' <span style="color:#e8ff47">◎{feed.sync_frame}</span>'
+                         if feed.sync_frame>0 else "")
+            crop_info = (f' <span style="color:#47d4ff">crop:{FeedState.fmt_time(feed.crop_start_frame/max(feed.fps,1))}</span>'
+                         if feed.is_cropped else "")
+            lbl = QLabel(
+                f"<span style='color:{col}'>&#9679;</span> <b>{short}</b>"
+                f"{sync_info}{crop_info}<br>"
+                f"&nbsp;&nbsp;now: #{fn} ({ts})")
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("font-size:10px;padding:2px 0;")
+            self._sync_status_layout.addWidget(lbl)
+
+    def _update_crop_preview(self):
+        if not self.feeds or not any(f.is_cropped for f in self.feeds):
+            self._crop_preview_lbl.setText("No sync point set."); return
+        lines = []
+        for feed in self.feeds:
+            start_s = feed.crop_start_frame/max(feed.fps,1)
+            end_s   = feed.crop_end_frame/max(feed.fps,1) if feed.crop_end_frame>0 else feed.duration_s
+            short   = feed.label if len(feed.label)<=16 else feed.label[:14]+"..."
+            lines.append(f"{short}: {FeedState.fmt_time(start_s)}"
+                         f"→{FeedState.fmt_time(end_s)}")
+        self._crop_preview_lbl.setText("\n".join(lines))
+
+    def _get_ffmpeg(self):
+        global _FFMPEG_PATH
+        if _FFMPEG_PATH and os.path.isfile(_FFMPEG_PATH): return _FFMPEG_PATH
+        import shutil as _sh
+        ff = _sh.which("ffmpeg")
+        if ff: _FFMPEG_PATH=ff; return ff
+        sd = os.path.dirname(os.path.abspath(__file__))
+        for c in [os.path.join(sd,"ffmpeg","bin","ffmpeg.exe"),
+                  os.path.join(sd,"ffmpeg.exe"),
+                  r"C:fmpeginfmpeg.exe"]:
+            if os.path.isfile(c): _FFMPEG_PATH=c; return c
+        return None
+
+    def _ffmpeg_cmd(self, *args):
+        ff = self._get_ffmpeg()
+        if not ff:
+            raise FileNotFoundError(
+                "ffmpeg not found. Auto-download may have failed.\n"
+                "Place ffmpeg.exe next to main_qt.py.")
+        return [ff]+list(args)
+
+    def _export_feed(self, feed_id: int):
+        """Export one feed respecting crop range. Stream-copy = 4K original quality."""
+        feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
+        if not feed: return
+        out_dir = QFileDialog.getExistingDirectory(self,"Select output folder","./")
         if not out_dir: return
-        base     = os.path.splitext(os.path.basename(self.feeds[0].file_path))[0]
-        out_path = os.path.join(out_dir, base + "_redacted.mp4")
-        with open("./temp_dir/videos.txt", "w") as f:
-            for i in range(1, self.num_of_video_chunks + 1):
-                f.write(f"file 'redact/4K/video_{i}.mp4'\n")
-        subprocess.run(
-            ["ffmpeg", "-f", "concat", "-safe", "0",
-             "-i", "./temp_dir/videos.txt", "-c", "copy", out_path],
-            check=True)
-        self.log(f"Exported → {out_path}")
+        base     = os.path.splitext(os.path.basename(feed.file_path))[0]
+        out_path = os.path.join(out_dir, base+"_export.mp4")
+        # Path 1: redaction chunks (feed 0 only)
+        if feed_id==0 and self.num_of_video_chunks and os.path.exists("temp_dir/redact/4K"):
+            with open("./temp_dir/videos.txt","w") as fh:
+                for i in range(1,self.num_of_video_chunks+1):
+                    fh.write(f"file 'redact/4K/video_{i}.mp4'\n")
+            try:
+                subprocess.run(self._ffmpeg_cmd("-y","-f","concat","-safe","0",
+                    "-i","./temp_dir/videos.txt","-c","copy",out_path),
+                    check=True,capture_output=True)
+                self.log(f"Exported -> {out_path}"); return
+            except (FileNotFoundError,subprocess.CalledProcessError) as e:
+                self.log(f"Export error: {e}"); return
+        # Path 2+3: stream-copy with optional crop window
+        try:
+            cmd = self._ffmpeg_cmd("-y")
+        except FileNotFoundError as e:
+            self.log(str(e)); return
+        if feed.crop_start_frame > 0:
+            cmd += ["-ss", f"{feed.crop_start_frame/max(feed.fps,1):.6f}"]
+        cmd += ["-i", feed.file_path]
+        if feed.crop_end_frame > 0:
+            dur = (feed.crop_end_frame-feed.crop_start_frame)/max(feed.fps,1)
+            cmd += ["-t", f"{dur:.6f}"]
+        cmd += ["-c","copy", out_path]
+        try:
+            subprocess.run(cmd,check=True,capture_output=True)
+            self.log(f"Exported -> {out_path}")
+        except subprocess.CalledProcessError as e:
+            self.log(f"Export error: {e.stderr.decode(errors='replace')}")
+
+    def _export_all_cropped(self):
+        """Export all feeds with their crop ranges in one go."""
+        if not self.feeds: self.log("No feeds loaded."); return
+        out_dir = QFileDialog.getExistingDirectory(self,"Select output folder","./")
+        if not out_dir: return
+        for feed in self.feeds:
+            self._export_feed_to(feed, out_dir)
+
+    def _export_feed_to(self, feed, out_dir):
+        base     = os.path.splitext(os.path.basename(feed.file_path))[0]
+        out_path = os.path.join(out_dir, base+"_export.mp4")
+        try:
+            cmd = self._ffmpeg_cmd("-y")
+        except FileNotFoundError as e:
+            self.log(str(e)); return
+        if feed.crop_start_frame > 0:
+            cmd += ["-ss", f"{feed.crop_start_frame/max(feed.fps,1):.6f}"]
+        cmd += ["-i", feed.file_path]
+        if feed.crop_end_frame > 0:
+            dur = (feed.crop_end_frame-feed.crop_start_frame)/max(feed.fps,1)
+            cmd += ["-t", f"{dur:.6f}"]
+        cmd += ["-c","copy",out_path]
+        self.log(f"Exporting {feed.label}...")
+        QApplication.processEvents()
+        try:
+            subprocess.run(cmd,check=True,capture_output=True)
+            self.log(f"  -> {out_path}")
+        except subprocess.CalledProcessError as e:
+            self.log(f"  FAIL: {e.stderr.decode(errors='replace')}")
 
     # ------------------------------------------------------------------ #
     #  Sync  (auto-sync + OCR from main_qt.py, unchanged)
