@@ -35,3 +35,93 @@ Later: Redact selection-- there is a primary video (that we can select to redact
 Export logic-- might put buttons under videos, or right-clicks (or both).
 Later on focus for UI-
 Bigger canvas to allow the screen have better view, maybe smaller bottons on the bottom and remove unnecessary components like just like a real video player.
+
+March 22th need to install:
+pip install PyOpenGL PyOpenGL_accelerate
+
+
+
+
+Here's a complete summary of every modification made to main_qt.py from the original:
+
+Imports
+
+Removed from PIL import Image — PIL no longer needed in display path
+Added import ctypes — needed for GL VBO offset pointer
+Added from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+Added from PyQt6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
+Added all from OpenGL.GL import (...) — PyOpenGL bindings for texture upload and draw calls
+
+
+FeedState.__init__
+
+Added platform-specific backend selection: CAP_MSMF (Windows), CAP_AVFOUNDATION (macOS), CAP_ANY (Linux)
+Added fallback: if backend opens but returns frame_width == 0 (MSMF Unicode path failure), releases and retries with default backend
+
+
+FeedCanvas — complete rewrite from QLabel → QOpenGLWidget
+What's gone:
+
+self._last_pixmap — no more QPixmap
+display_frame converting via cv2.cvtColor → QImage → QPixmap.scaled → QPainter.drawPixmap
+paintEvent using QPainter as primary renderer
+
+What's new:
+
+_gl_ready flag — guards paintGL/resizeGL from running before initializeGL completes
+_pending_frame — numpy array set by display_frame(), consumed by paintGL()
+_tex_id, _tex_w, _tex_h — GL texture handle and current allocation size
+_shader — QOpenGLShaderProgram with GLSL vertex + fragment shaders
+_vao, _vbo — fullscreen quad geometry buffers
+initializeGL() — compiles shaders, allocates VAO/VBO, creates texture
+resizeGL() — calls glViewport + recomputes quad vertices for letterbox
+_update_quad() — recomputes NDC quad vertices to preserve video aspect ratio (letterbox/pillarbox). Called from paintGL context only — no makeCurrent/doneCurrent
+paintGL() — uploads frame via glTexSubImage2D (no .tobytes() copy, passes numpy array directly), draws quad, then QPainter overlay with beginNativePainting/endNativePainting bracket
+mouseReleaseEvent bbox mapping — rewritten to use letterbox display rect instead of pixmap size
+
+GLSL shaders (new):
+
+_VERT_SRC — passes UV coords through
+_FRAG_SRC — samples texture, outputs RGB. BGR swap handled by GL_BGR upload format, no manual swizzle
+
+
+RedactPlayerQt.__init__
+
+Removed frame_update_sleep_ms — dead variable, never read
+Added self._last_rendered_frame = -1 — prevents redundant cap.read() when frame hasn't changed
+Added self._temp_files: list[str] = [] — tracks temp dirs for Unicode path copies
+Timer changed: setInterval(8) default (was 16), setTimerType(Qt.TimerType.PreciseTimer) added (bypasses Windows 15ms coalescing)
+
+
+_init_primary — rewritten
+
+Old: always opened a second cv2.VideoCapture(feed0.file_path) as self.video
+New: reuses feed0.cap for raw playback (self.video = feed0.cap) — avoids the two-handle H.264 bug where second handle returns ret=False on Windows
+Only opens a new cap when playing temp_dir_face/video_face.mp4 (different file)
+Calls self._set_timer_interval(self.fps) after loading to tune timer to video fps
+
+
+remove_feed
+
+Added guard against double-releasing self.video when it's the same object as feed0.cap
+
+
+_on_tick — rewritten
+
+Added _last_rendered_frame check: skips cap.read() entirely when wall-clock hasn't advanced to a new frame number. Fixes the core bug where a 60fps timer was reading a 10fps video 6 times per frame, advancing the cap 6 positions per display frame
+Drift threshold tightened from > 2 to > 1 frames
+
+
+New methods
+
+_safe_open_cap(path) — handles Unicode/CJK/space paths that MSMF can't open directly. Detects failure via frame_width == 0, copies file to ASCII temp dir, opens from there. Temp dir added to self._temp_files
+_set_timer_interval(fps) — sets QTimer interval to 1000/fps ms, ensures timer fires at least once per frame for any fps
+
+
+closeEvent
+
+Added cleanup of self._temp_files temp directories
+
+
+Logic methods (unchanged from original main_qt.py)
+static_redaction, tracker_redaction, reset_with_raw, reset_with_face_redact, face_redaction_fn, export_fn, _auto_sync, _apply_offsets, _recompute_relative_offsets, _extract_timestamp_from_frame, _sample_timestamps — all ported from main.py with full implementations replacing the stubs.

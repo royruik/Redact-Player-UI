@@ -6,7 +6,7 @@ Logic layer: fully ported from main.py (wall-clock playback, chunking, all
              redaction methods, face redaction, export, load_chunks_folder).
 
 Requirements:
-    pip install PyQt6 opencv-python Pillow ultralytics pytesseract
+    pip install PyQt6 opencv-python Pillow ultralytics pytesseract PyOpenGL PyOpenGL_accelerate
 """
 
 import os
@@ -16,9 +16,9 @@ import shutil
 import subprocess
 import time
 
+import ctypes
 import cv2
 import numpy as np
-from PIL import Image
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton,
@@ -29,6 +29,20 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint, QRect
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont
+from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+from PyQt6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
+from OpenGL.GL import (
+    glGenTextures, glBindTexture, glTexImage2D, glTexSubImage2D,
+    glTexParameteri, glGenBuffers, glBindBuffer, glBufferData,
+    glGenVertexArrays, glBindVertexArray, glEnableVertexAttribArray,
+    glVertexAttribPointer, glDrawArrays, glViewport,
+    glClearColor, glClear, glActiveTexture, glUniform1i, glUniform2f,
+    GL_TEXTURE_2D, GL_RGB, GL_BGR, GL_UNSIGNED_BYTE,
+    GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_LINEAR,
+    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE,
+    GL_ARRAY_BUFFER, GL_DYNAMIC_DRAW, GL_FLOAT, GL_FALSE,
+    GL_TRIANGLE_STRIP, GL_COLOR_BUFFER_BIT, GL_TEXTURE0,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -42,7 +56,21 @@ class FeedState:
         self.file_path = file_path
         self.label     = os.path.basename(file_path)
 
-        cap = cv2.VideoCapture(file_path)
+        # Pick the best hardware-accelerated backend per platform:
+        #   Windows → CAP_MSMF  (Media Foundation, DXVA2/D3D11VA GPU decode)
+        #   macOS   → CAP_AVFOUNDATION (VideoToolbox GPU decode)
+        #   Linux   → CAP_ANY   (FFmpeg, add GStreamer for HW accel if needed)
+        if sys.platform == "win32":
+            backend = cv2.CAP_MSMF
+        elif sys.platform == "darwin":
+            backend = cv2.CAP_AVFOUNDATION
+        else:
+            backend = cv2.CAP_ANY
+        cap = cv2.VideoCapture(file_path, backend)
+        if not cap.isOpened() or cap.get(cv2.CAP_PROP_FRAME_WIDTH) == 0:
+            # MSMF failed (Unicode/spaces in path) — fall back to default backend
+            cap.release()
+            cap = cv2.VideoCapture(file_path)
         if not cap.isOpened():
             raise IOError(f"Cannot open video: {file_path}")
         self.cap          = cap
@@ -229,10 +257,55 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 
 
 # ---------------------------------------------------------------------------
-# FeedCanvas  (from main_qt.py unchanged)
+# FeedCanvas  —  QOpenGLWidget-based video frame display
+#
+# Display path:  cap.read() → numpy BGR → GL texture (no cv2.cvtColor,
+#                no QPixmap, no PIL) → GLSL fragment shader → screen
+#
+# Overlay path:  QPainter drawn on top of the GL surface after each frame
+#                (bbox rect, label, timestamp, PRIMARY badge)
+#
+# Redaction:     FeedCanvas never touches the redaction pipeline.
+#                Redaction methods (static_redaction etc.) operate directly
+#                on 4K chunk files via cv2.VideoCapture/VideoWriter.
 # ---------------------------------------------------------------------------
-class FeedCanvas(QLabel):
-    bboxSelected   = pyqtSignal(int, int, int, int)
+
+# GLSL shaders ---------------------------------------------------------------
+_VERT_SRC = """
+#version 330 core
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    v_uv        = a_uv;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+_FRAG_SRC = """
+#version 330 core
+uniform sampler2D u_tex;
+in  vec2 v_uv;
+out vec4 frag;
+void main() {
+    // GL_BGR upload means OpenGL has already swapped to RGB internally —
+    // texture() returns RGB directly, no manual swizzle needed.
+    frag = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}
+"""
+# ----------------------------------------------------------------------------
+
+
+class FeedCanvas(QOpenGLWidget):
+    """
+    OpenGL-accelerated video frame display widget.
+
+    API kept identical to the old QLabel version:
+      display_frame(frame_bgr)  — accepts a numpy BGR array, updates display
+      bboxSelected signal       — emitted on mouse drag release (primary only)
+      removeRequested signal    — emitted when ✕ button clicked
+    """
+    bboxSelected    = pyqtSignal(int, int, int, int)
     removeRequested = pyqtSignal(int)
 
     def __init__(self, feed: FeedState, is_primary: bool = False, parent=None):
@@ -240,17 +313,26 @@ class FeedCanvas(QLabel):
         self.feed       = feed
         self.is_primary = is_primary
         self.setObjectName("feedCellPrimary" if is_primary else "feedCell")
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(160, 90)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setScaledContents(False)
 
+        self._gl_ready = False  # True after initializeGL completes
+
+        # pending frame — set by display_frame(), consumed by paintGL()
+        self._pending_frame: np.ndarray | None = None
+        self._tex_id        = None   # GL texture handle
+        self._tex_w         = 0      # current texture allocation size
+        self._tex_h         = 0
+        self._shader        = None   # QOpenGLShaderProgram
+        self._vao           = None
+        self._vbo           = None
+        self._has_frame     = False  # True once first frame uploaded
+
+        # bbox drag state (primary feed only)
         self._drag_start: QPoint | None = None
-        self._drag_end:   QPoint | None = None
         self._bbox_rect:  QRect  | None = None
-        self._last_pixmap: QPixmap | None = None
 
-        # hover ✕ remove button
+        # hover ✕ remove button (plain widget child, drawn by Qt)
         self._remove_btn = QPushButton("✕", self)
         self._remove_btn.setFixedSize(22, 22)
         self._remove_btn.setStyleSheet(
@@ -259,61 +341,196 @@ class FeedCanvas(QLabel):
             "QPushButton:hover { background: rgba(255,60,60,1.0); }"
         )
         self._remove_btn.hide()
-        self._remove_btn.clicked.connect(lambda: self.removeRequested.emit(self.feed.feed_id))
+        self._remove_btn.clicked.connect(
+            lambda: self.removeRequested.emit(self.feed.feed_id))
 
-        self.setText(f"Feed {feed.feed_id + 1}\n{feed.label}")
-        self.setStyleSheet("color: #333; font-size: 14px;")
+    # ── public API ────────────────────────────────────────────────────────────
 
-    def display_frame(self, frame_bgr):
-        h, w = frame_bgr.shape[:2]
-        rgb  = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
-        px   = QPixmap.fromImage(qimg).scaled(
-            self.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self._last_pixmap = px
-        self.update()
+    def display_frame(self, frame_bgr: np.ndarray):
+        """Drop in the next BGR frame; triggers a GL repaint."""
+        self._pending_frame = frame_bgr
+        self.update()   # schedules paintGL()
+
+    # ── GL lifecycle ─────────────────────────────────────────────────────────
+
+    def initializeGL(self):
+        """Called once by Qt after the GL context is created."""
+        self._gl_ready = False   # set True only when fully initialised
+        glClearColor(0.05, 0.05, 0.07, 1.0)   # near-black background
+
+        # Compile shaders
+        self._shader = QOpenGLShaderProgram(self)
+        self._shader.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex,   _VERT_SRC)
+        self._shader.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _FRAG_SRC)
+        self._shader.link()
+
+        # Full-screen quad  (NDC pos + UV, UV y-flipped so row-0 = top)
+        #  pos          uv
+        # (-1, 1)  →  (0, 0)   top-left
+        # ( 1, 1)  →  (1, 0)   top-right
+        # (-1,-1)  →  (0, 1)   bottom-left
+        # ( 1,-1)  →  (1, 1)   bottom-right
+        quad = np.array([
+            -1.0,  1.0,   0.0, 0.0,
+             1.0,  1.0,   1.0, 0.0,
+            -1.0, -1.0,   0.0, 1.0,
+             1.0, -1.0,   1.0, 1.0,
+        ], dtype=np.float32)
+
+        self._vao = glGenVertexArrays(1)
+        glBindVertexArray(self._vao)
+
+        self._vbo = glGenBuffers(1)
+        glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
+        glBufferData(GL_ARRAY_BUFFER, quad.nbytes, quad, GL_DYNAMIC_DRAW)
+
+        stride = 4 * quad.itemsize   # 4 floats per vertex
+        glEnableVertexAttribArray(0)
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, None)           # pos
+        glEnableVertexAttribArray(1)
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride,
+                              ctypes.c_void_p(2 * quad.itemsize))                # uv
+
+        glBindVertexArray(0)
+
+        # Texture (will be allocated on first frame)
+        self._tex_id = glGenTextures(1)
+        glBindTexture(GL_TEXTURE_2D, self._tex_id)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+        self._gl_ready = True   # all GL objects allocated — safe to paintGL
+
+    def resizeGL(self, w: int, h: int):
+        if not getattr(self, '_gl_ready', False):
+            return
+        glViewport(0, 0, w, h)
+        self._update_quad(w, h)
+
+    def _update_quad(self, widget_w: int, widget_h: int):
+        """
+        Recompute quad NDC vertices to letterbox/pillarbox the video
+        inside the widget while preserving the video's aspect ratio.
+        """
+        vw = self.feed.frame_w or widget_w
+        vh = self.feed.frame_h or widget_h
+        if vw == 0 or vh == 0 or widget_w == 0 or widget_h == 0:
+            return
+
+        video_ar  = vw / vh
+        widget_ar = widget_w / widget_h
+
+        if widget_ar > video_ar:
+            # Widget is wider → pillarbox: shrink x
+            sx = video_ar / widget_ar
+            sy = 1.0
+        else:
+            # Widget is taller → letterbox: shrink y
+            sx = 1.0
+            sy = widget_ar / video_ar
+
+        quad = np.array([
+            -sx,  sy,   0.0, 0.0,
+             sx,  sy,   1.0, 0.0,
+            -sx, -sy,   0.0, 1.0,
+             sx, -sy,   1.0, 1.0,
+        ], dtype=np.float32)
+
+        if self._vbo is not None:
+            # Context must already be current (called from paintGL or resizeGL).
+            # Do NOT call makeCurrent/doneCurrent here — releasing the context
+            # mid-paintGL poisons all subsequent GL calls.
+            glBindBuffer(GL_ARRAY_BUFFER, self._vbo)
+            glBufferData(GL_ARRAY_BUFFER, quad.nbytes, quad, GL_DYNAMIC_DRAW)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+
+    def paintGL(self):
+        """Called by Qt each time the widget needs repainting."""
+        if not getattr(self, '_gl_ready', False):
+            return   # initializeGL not yet complete
+
+        glClear(GL_COLOR_BUFFER_BIT)
+
+        # Upload new frame if one is waiting
+        if self._pending_frame is not None:
+            frame = self._pending_frame
+            self._pending_frame = None
+            h, w = frame.shape[:2]
+
+            # np.ascontiguousarray is a no-op if already C-contiguous (most frames
+            # from cap.read() are). Passing the array directly to PyOpenGL avoids
+            # the full 6MB .tobytes() copy that was happening on every frame.
+            frame_c = np.ascontiguousarray(frame)
+            glBindTexture(GL_TEXTURE_2D, self._tex_id)
+            if w != self._tex_w or h != self._tex_h:
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0,
+                             GL_BGR, GL_UNSIGNED_BYTE, frame_c)
+                self._tex_w, self._tex_h = w, h
+                self._has_frame = True
+                self._update_quad(self.width(), self.height())
+            else:
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h,
+                                GL_BGR, GL_UNSIGNED_BYTE, frame_c)
+            glBindTexture(GL_TEXTURE_2D, 0)
+
+        if not self._has_frame:
+            return
+
+        # Draw textured quad
+        self._shader.bind()
+        glActiveTexture(GL_TEXTURE0)
+        glBindTexture(GL_TEXTURE_2D, self._tex_id)
+        self._shader.setUniformValue("u_tex", 0)
+        glBindVertexArray(self._vao)
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+        glBindVertexArray(0)
+        glBindTexture(GL_TEXTURE_2D, 0)
+        self._shader.release()
+
+        # ── Overlay via QPainter ───────────────────────────────────────────
+        # beginNativePainting / endNativePainting bracket is required when
+        # mixing QPainter with raw GL calls inside paintGL — it saves/restores
+        # Qt's GL state so the two don't clobber each other.
+        painter = QPainter(self)
+        painter.beginNativePainting()
+        painter.endNativePainting()
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        def _shadow(px, py, text, color, size=9):
+            painter.setFont(QFont("Courier New", size, QFont.Weight.Bold))
+            painter.setPen(QColor(0, 0, 0, 180))
+            painter.drawText(px + 1, py + 1, text)
+            painter.setPen(QColor(color))
+            painter.drawText(px, py, text)
+
+        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
+        _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
+
+        ts  = FeedState.fmt_time(self.feed.current_frame_num / max(self.feed.fps, 1))
+        tot = FeedState.fmt_time(self.feed.duration_s)
+        _shadow(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
+
+        if self.is_primary:
+            _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
+
+        if self._bbox_rect:
+            painter.setPen(QPen(QColor(232, 255, 71), 2))
+            painter.setBrush(QColor(232, 255, 71, 15))
+            painter.drawRect(self._bbox_rect)
+
+        painter.end()
+
+    # ── Widget events ─────────────────────────────────────────────────────────
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._remove_btn.move(self.width() - 28, 6)
 
-    def enterEvent(self, event):  self._remove_btn.show()
-    def leaveEvent(self, event):  self._remove_btn.hide()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        if self._last_pixmap:
-            x = (self.width()  - self._last_pixmap.width())  // 2
-            y = (self.height() - self._last_pixmap.height()) // 2
-            painter.drawPixmap(x, y, self._last_pixmap)
-
-            def _shadow_text(px, py, text, color, size=9):
-                painter.setFont(QFont("Courier New", size, QFont.Weight.Bold))
-                painter.setPen(QColor(0, 0, 0, 180))
-                painter.drawText(px + 1, py + 1, text)
-                painter.setPen(QColor(color))
-                painter.drawText(px, py, text)
-
-            color = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"][self.feed.feed_id % 4]
-            _shadow_text(8, 18, self.feed.label, color)
-
-            ts  = FeedState.fmt_time(self.feed.current_frame_num / max(self.feed.fps, 1))
-            tot = FeedState.fmt_time(self.feed.duration_s)
-            _shadow_text(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
-
-            if self.is_primary:
-                _shadow_text(self.width() - 72, 18, "PRIMARY", "#e8ff47")
-
-            if self._bbox_rect:
-                painter.setPen(QPen(QColor(232, 255, 71), 2))
-                painter.setBrush(QColor(232, 255, 71, 15))
-                painter.drawRect(self._bbox_rect)
-        else:
-            super().paintEvent(event)
-        painter.end()
+    def enterEvent(self, event): self._remove_btn.show()
+    def leaveEvent(self, event): self._remove_btn.hide()
 
     def mousePressEvent(self, event):
         if self.is_primary and event.button() == Qt.MouseButton.LeftButton:
@@ -330,13 +547,23 @@ class FeedCanvas(QLabel):
         if self.is_primary and self._drag_start:
             self._bbox_rect = QRect(self._drag_start, event.pos()).normalized()
             self.update()
-            if self._last_pixmap and self.feed.frame_w:
-                px_w = self._last_pixmap.width()
-                px_h = self._last_pixmap.height()
-                ox   = (self.width()  - px_w) // 2
-                oy   = (self.height() - px_h) // 2
-                sx   = self.feed.frame_w / px_w
-                sy   = self.feed.frame_h / px_h
+            if self.feed.frame_w and self._tex_w:
+                # Map widget coords → original frame coords via the letterbox quad
+                # Compute the letterboxed display rect first
+                vw, vh = self.feed.frame_w, self.feed.frame_h
+                ww, wh = self.width(), self.height()
+                video_ar  = vw / vh
+                widget_ar = ww / wh
+                if widget_ar > video_ar:
+                    disp_w = int(wh * video_ar)
+                    disp_h = wh
+                else:
+                    disp_w = ww
+                    disp_h = int(ww / video_ar)
+                ox = (ww - disp_w) // 2
+                oy = (wh - disp_h) // 2
+                sx = vw / disp_w
+                sy = vh / disp_h
                 self.bboxSelected.emit(
                     int((self._bbox_rect.left()   - ox) * sx),
                     int((self._bbox_rect.top()    - oy) * sy),
@@ -378,8 +605,6 @@ class RedactPlayerQt(QMainWindow):
         self.frame_num              = 1
         self.total_dur              = "00:00:00"
         self.face_video_file_path   = None
-        self.frame_update_sleep_ms  = 1   # kept for compat; not used for timing
-
         # ── chunking (redaction pipeline only) ──
         self.video_chunks: list        = []
         self.num_of_video_chunks       = None
@@ -391,6 +616,11 @@ class RedactPlayerQt(QMainWindow):
         # ── redaction log ──
         self.redaction_log: list[dict] = []
 
+        # track last rendered frame to avoid reading cap when frame hasn't changed
+        self._last_rendered_frame: int = -1
+
+        self._temp_files: list[str] = []  # temp dirs for Unicode path copies
+
         # ── face model (lazy) ──
         self._yolo_model = None
 
@@ -399,7 +629,8 @@ class RedactPlayerQt(QMainWindow):
 
         # Playback timer — fires at ~60fps; actual speed controlled by wall clock
         self._timer = QTimer(self)
-        self._timer.setInterval(16)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)  # bypasses Windows 15ms coalescing
+        self._timer.setInterval(8)  # updated to video fps on load via _set_timer_interval()
         self._timer.timeout.connect(self._on_tick)
         self._timer.start()
 
@@ -717,19 +948,34 @@ class RedactPlayerQt(QMainWindow):
             self._init_primary(feed)
 
     def _init_primary(self, feed0):
-        """Open a dedicated playback cap for feed0 and read metadata."""
-        in_path = ("temp_dir_face/video_face.mp4"
-                   if os.path.exists("temp_dir_face/video_face.mp4")
-                   else feed0.file_path)
-        self.face_video_file_path = in_path
+        """Set up playback cap for feed0.
 
-        if self.video is not None:
-            self.video.release()
-        self.video        = cv2.VideoCapture(in_path)
-        self.fps          = self.video.get(cv2.CAP_PROP_FPS) or 30.0
-        self.frame_w      = int(self.video.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.frame_h      = int(self.video.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.total_frames = int(self.video.get(cv2.CAP_PROP_FRAME_COUNT))
+        Reuses feed0.cap (already open from FeedState.__init__) for normal
+        playback — avoids opening the same file twice, which breaks H.264
+        decoding on Windows (second handle reads but cap.read() returns False).
+
+        Only opens a new cap when playing the face-redacted version, which is
+        a different file entirely.
+        """
+        face_path = "temp_dir_face/video_face.mp4"
+        if os.path.exists(face_path):
+            # Face-redacted file — different path, needs its own cap
+            in_path = face_path
+            if self.video is not None and self.video is not feed0.cap:
+                self.video.release()
+            self.video = self._safe_open_cap(in_path)
+        else:
+            # Raw file — reuse the cap FeedState already has open
+            in_path = feed0.file_path
+            if self.video is not None and self.video is not feed0.cap:
+                self.video.release()
+            self.video = feed0.cap
+
+        self.face_video_file_path = in_path
+        self.fps          = feed0.cap.get(cv2.CAP_PROP_FPS) or 30.0
+        self.frame_w      = int(feed0.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.frame_h      = int(feed0.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        self.total_frames = int(feed0.cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         # sync FeedState metadata
         feed0.fps          = self.fps
@@ -748,6 +994,10 @@ class RedactPlayerQt(QMainWindow):
         self.log(f"Primary: {feed0.label}  {self.frame_w}×{self.frame_h} "
                  f"@ {self.fps:.2f}fps  {self.total_dur}")
 
+        # Tune timer interval to the video fps so the tick fires at least once
+        # per frame. Cap at 1ms — Qt/OS won't go lower anyway.
+        self._set_timer_interval(self.fps)
+
         for d in ["./temp_dir/raw/720p", "./temp_dir/raw/4K",
                   "./temp_dir/face/720p", "./temp_dir/face/4K",
                   "./temp_dir/redact/720p", "./temp_dir/redact/4K"]:
@@ -760,11 +1010,13 @@ class RedactPlayerQt(QMainWindow):
 
         # Reset all playback state when primary is removed
         if feed_id == 0:
-            self.is_playing    = False
+            self.is_playing = False
             self.btn_play.setText("▶")
-            if self.video is not None:
+            # Only release self.video if it's a separate cap (face-redacted path).
+            # If it's feed0.cap, target.release() below will close it.
+            if self.video is not None and (not self.feeds or self.video is not self.feeds[0].cap):
                 self.video.release()
-            self.video         = None
+            self.video = None
             self.fps           = None
             self.frame_w       = None
             self.frame_h       = None
@@ -930,6 +1182,7 @@ class RedactPlayerQt(QMainWindow):
         self.scrubber.setValue(0)
         self.lbl_time.setText(f"00:00:00 / {self.total_dur}")
 
+        self._set_timer_interval(self.fps)
         self.log(f"Loaded {num_chunks} chunks from '{folder}'")
         self.log(f"  {frame_w}×{frame_h} @ {fps:.2f}fps | "
                  f"{num_chunks} chunks × {frames_per_chunk} frames | ~{self.total_dur}")
@@ -953,10 +1206,16 @@ class RedactPlayerQt(QMainWindow):
         self.is_playing = not self.is_playing
         self.btn_play.setText("⏸" if self.is_playing else "▶")
         if self.is_playing:
-            self._last_tick = time.time()
+            self._last_tick           = time.time()
+            self._last_rendered_frame = -1  # force first frame decode
 
     def _on_tick(self):
-        """Wall-clock playback tick — advances master_pos_s by real elapsed time."""
+        """Wall-clock playback tick — advances master_pos_s by real elapsed time.
+
+        cap.read() is only called when frame_num actually changes.
+        The timer fires at 60fps but for a 10fps video only 1 in 6 ticks
+        will trigger a decode — this is what keeps the video at the correct speed.
+        """
         if not self.is_playing:
             return
 
@@ -968,7 +1227,7 @@ class RedactPlayerQt(QMainWindow):
         spd = self.playback_speed
 
         now     = time.time()
-        elapsed = min(now - self._last_tick, 0.5)   # clamp: ignore UI freezes
+        elapsed = min(now - self._last_tick, 0.5)
         self._last_tick = now
 
         self.master_pos_s += elapsed * spd
@@ -979,25 +1238,42 @@ class RedactPlayerQt(QMainWindow):
             self.is_playing   = False
             self.btn_play.setText("▶")
 
-        self.frame_num = max(1, int(self.master_pos_s * fps) + 1)
+        new_frame_num = max(1, int(self.master_pos_s * fps) + 1)
 
-        # ── render primary feed directly from its raw cap ──────────────
+        # Only decode and display when the target frame has actually changed.
+        # Without this guard, a 60fps timer reading a 10fps video calls cap.read()
+        # 6 times per frame, advancing the cap 6 positions before displaying anything.
+        if new_frame_num == self._last_rendered_frame:
+            # Same frame — just keep the scrubber/label in sync and return
+            if not self._scrubbing and self.total_frames:
+                self.scrubber.blockSignals(True)
+                self.scrubber.setValue(self.frame_num)
+                self.scrubber.blockSignals(False)
+            return
+
+        self.frame_num             = new_frame_num
+        self._last_rendered_frame  = new_frame_num
+
+        # ── render primary feed ────────────────────────────────────────
         if self.feeds:
-            feed0 = self.feeds[0]
-            cap   = self.video if (self.video and self.video.isOpened()) else feed0.cap
+            feed0    = self.feeds[0]
+            cap      = self.video if (self.video and self.video.isOpened()) else feed0.cap
             expected = self.frame_num - 1
-            if abs(int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - expected) > 2:
+            current  = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+            # seek only when cap has drifted (e.g. after a scrub or jump)
+            if abs(current - expected) > 1:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, expected)
             ret, frame = cap.read()
             if ret and self.feed_canvases:
                 self.feed_canvases[0].display_frame(frame)
                 feed0.current_frame_num = self.frame_num
 
-            # ── secondary feeds with per-feed offset ───────────────────
+            # ── secondary feeds ────────────────────────────────────────
             for i, feed in enumerate(self.feeds[1:], 1):
                 local_s      = self.master_pos_s - feed.offset_s
                 target_frame = max(0, min(int(local_s * feed.fps), feed.total_frames - 1))
-                if abs(int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES)) - target_frame) > 2:
+                cur          = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
+                if abs(cur - target_frame) > 1:
                     feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
                 ret2, frame2 = feed.cap.read()
                 if ret2 and i < len(self.feed_canvases):
@@ -1611,6 +1887,58 @@ class RedactPlayerQt(QMainWindow):
     #  Helpers
     # ------------------------------------------------------------------ #
 
+    def _safe_open_cap(self, path: str):
+        """
+        Open a cv2.VideoCapture, working around the MSMF limitation that it
+        cannot handle Unicode characters or certain special characters in file
+        paths (common with CJK filenames on Windows).
+
+        Strategy: attempt to open directly first. If MSMF reports 0x0 (opened
+        but unreadable), copy the file to an ASCII temp path and open from there.
+        The temp file is tracked in self._temp_files and deleted on closeEvent.
+        """
+        import tempfile
+        if sys.platform == "win32":
+            backend = cv2.CAP_MSMF
+        elif sys.platform == "darwin":
+            backend = cv2.CAP_AVFOUNDATION
+        else:
+            backend = cv2.CAP_ANY
+
+        cap = cv2.VideoCapture(path, backend)
+        if cap.isOpened() and cap.get(cv2.CAP_PROP_FRAME_WIDTH) > 0:
+            return cap   # opened fine
+
+        # MSMF failed on this path — copy to ASCII temp and retry
+        cap.release()
+        ext     = os.path.splitext(path)[1] or ".mp4"
+        tmpdir  = tempfile.mkdtemp(prefix="rp_")
+        tmpfile = os.path.join(tmpdir, "video" + ext)
+        self.log(f"  [info] Path contains Unicode/spaces — copying to temp for MSMF…")
+        import shutil as _sh
+        _sh.copy2(path, tmpfile)
+        self._temp_files.append(tmpdir)   # cleaned up on exit
+        cap = cv2.VideoCapture(tmpfile, backend)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(tmpfile)
+        return cap
+
+    def _set_timer_interval(self, fps: float):
+        """Set the playback timer interval so it fires at least once per frame.
+
+        For 30fps  → 16ms  (one tick per frame, timer matches display)
+        For 60fps  → 8ms
+        For 120fps → 4ms   (fires every 4ms; wall-clock math still governs
+                            exactly which frame is shown — no duplicate decodes)
+        Minimum is 1ms (OS/Qt lower bound). On Windows, PreciseTimer handles
+        anything >= 1ms accurately.
+        """
+        if not fps or fps <= 0:
+            return
+        interval = max(1, int(1000.0 / fps))
+        self._timer.setInterval(interval)
+        self.log(f"Playback timer: {interval}ms / tick  ({fps:.2f}fps video)")
+
     def _fmt_hms(self, t):
         t = max(0, int(t))
         h, r = divmod(t, 3600)
@@ -1632,6 +1960,10 @@ class RedactPlayerQt(QMainWindow):
         for d in ["temp_dir", "temp_dir_face"]:
             if os.path.exists(d):
                 shutil.rmtree(d)
+        # Clean up any Unicode-path temp copies
+        for tmpdir in self._temp_files:
+            if os.path.exists(tmpdir):
+                shutil.rmtree(tmpdir, ignore_errors=True)
         event.accept()
 
 
