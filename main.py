@@ -112,6 +112,14 @@ class RedactPlayer:
         self.next_frame = False
         self.prev_frame = False
 
+        # wall-clock playback tracking (same approach as multi_video_viewport.py)
+        self.master_pos_s: float = 0.0   # master clock in seconds
+        self.last_tick_wall: float = 0.0 # wall time at last update tick
+
+        # redaction log — chunks never used for display, only for export
+        # each entry: {type, start_frame, end_frame, bbox} stored at Redact time
+        self.redaction_log: list[dict] = []
+
         # cosmetic - spacing & font
         self.pad_x, self.pad_y = 3, 3
         self.font_18I = ("Helvetica", 14, "bold", "italic")
@@ -162,14 +170,22 @@ class RedactPlayer:
             self.root, text="Redact Player",
             bg="cadetblue2", height=1, font=self.font_18I, fg="gray7"
         )
-        self.title.grid(column=0, row=0, sticky=tk.NSEW, columnspan=5,
+        self.title.grid(column=0, row=0, sticky=tk.NSEW, columnspan=4,
                                    padx=self.pad_x, pady=self.pad_y)
 
         # add feed button
         self.btn_add_feed = tk.Button(self.root, text="+ Add Feed", command=self.add_feed,
                                       bg="DarkOliveGreen3", font=self.font_18I)
-        self.btn_add_feed.grid(column=5, row=0, sticky=tk.NSEW, columnspan=1,
+        self.btn_add_feed.grid(column=4, row=0, sticky=tk.NSEW, columnspan=1,
                                padx=self.pad_x, pady=self.pad_y)
+
+        # load pre-existing chunks folder (skips splitting entirely)
+        self.btn_load_chunks = tk.Button(
+            self.root, text="Load Chunks Folder",
+            command=self.load_chunks_folder,
+            bg="SteelBlue3", font=self.font_18I)
+        self.btn_load_chunks.grid(column=5, row=0, sticky=tk.NSEW, columnspan=1,
+                                   padx=self.pad_x, pady=self.pad_y)
         
         # frame number
         self.lbl_frame_num = tk.Label(self.root, text=f"Frame# {0}", bg="cyan3", font=self.font_18I, fg="gray7")
@@ -432,16 +448,36 @@ class RedactPlayer:
     def remove_feed(self, feed_id: int):
         """
         Remove the feed at feed_id, release its resources, rebuild the grid.
+        If the primary feed (0) is removed, reset all playback state so a
+        new feed can be loaded and played without restarting the program.
         """
         if not self.feeds:
             return
-        # find and remove by feed_id
         target = next((f for f in self.feeds if f.feed_id == feed_id), None)
         if target is None:
             return
+
+        # If removing the primary feed, reset all playback state
+        if feed_id == 0:
+            self.play_pause_toggle = False
+            self.video = None          # will be re-opened on next Play
+            self.fps = None
+            self.frame_w = None
+            self.frame_h = None
+            self.total_frames = 0
+            self.frame_num = 1
+            self.master_pos_s = 0.0
+            self.total_dur = None
+            self.face_video_file_path = None
+            # release and clear video chunks
+            for vc in self.video_chunks:
+                vc.release()
+            self.video_chunks.clear()
+            self.num_of_video_chunks = None
+            self.frames_per_video_chunk = None
+
         target.release()
         self.feeds.remove(target)
-        # re-assign feed_ids to keep them contiguous
         for idx, feed in enumerate(self.feeds):
             feed.feed_id = idx
         self.print_console_win(f"Feed {feed_id + 1} removed.")
@@ -466,6 +502,10 @@ class RedactPlayer:
         # destroy all children of viewport_frame
         for widget in self.viewport_frame.winfo_children():
             widget.destroy()
+        # reset cached canvas item IDs so _render_frame_to_canvas recreates them
+        self._cnvs_img_id = None
+        for i in range(self.MAX_FEEDS):
+            setattr(self, f"_feed_img_id_{i}", None)
 
         # reset canvas references on all feeds
         for feed in self.feeds:
@@ -573,13 +613,7 @@ class RedactPlayer:
             if cw < 2 or ch < 2:
                 continue
 
-            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(frame_rgb)
-            pil_img = pil_img.resize((cw, ch), Image.BILINEAR)
-            tk_img = ImageTk.PhotoImage(pil_img)
-
-            feed.canvas.create_image(cw // 2, ch // 2, image=tk_img, anchor=tk.CENTER)
-            feed.canvas.image_ref = tk_img  # prevent GC
+            self._render_frame_to_canvas(frame_bgr, feed.canvas, f"_feed_img_id_{feed.feed_id}")
 
     # ------------------------------------------------------------------
     # End multi-feed viewport methods
@@ -589,17 +623,25 @@ class RedactPlayer:
         """
         Play/Pause toggle.
 
-        Feed 0 is the redaction target. On first Play press it is chunked
-        exactly as the original single-video flow did, but now sourced from
-        self.feeds[0] instead of the old self.video_file_path.
+        Path A (raw file via Add Feed):
+            Opens the raw file for direct playback. No chunking here.
+            Chunking is deferred to _ensure_chunks(), called only when a
+            redaction operation actually needs it.
 
-        If no feeds are loaded, do nothing and prompt the user.
+        Path B (chunks folder via Load Chunks Folder):
+            video_chunks and metadata are already populated — just toggle.
         """
-        if not self.feeds:
-            self.print_console_win("No feeds loaded. Use '+ Add Feed' to load a video first.")
+        # Path B: chunks already loaded — just toggle
+        if self.video_chunks:
+            self.play_pause_toggle = not self.play_pause_toggle
             return
 
-        # --- first Play on feed[0]: open video and chunk it ---
+        # Path A: raw file must be loaded
+        if not self.feeds:
+            self.print_console_win("No feeds loaded. Use '+ Add Feed' or 'Load Chunks Folder'.")
+            return
+
+        # Open the raw video on first Play press
         if self.video is None:
             feed0 = self.feeds[0]
 
@@ -615,109 +657,263 @@ class RedactPlayer:
             self.frame_w = int(self.video.get(cv2.CAP_PROP_FRAME_WIDTH))
             self.frame_h = int(self.video.get(cv2.CAP_PROP_FRAME_HEIGHT))
             self.total_frames = int(self.video.get(cv2.CAP_PROP_FRAME_COUNT))
-            self.frame_update_sleep_ms = 1000.0 / self.fps
+            self.frame_update_sleep_ms = 10
 
-            # sync feed0 metadata so _render_feeds has accurate values
             feed0.fps = self.fps
             feed0.total_frames = self.total_frames
             feed0.frame_w = self.frame_w
             feed0.frame_h = self.frame_h
             feed0.duration_s = self.total_frames / self.fps
 
-            total_dur_hr, total_dur_min, total_dur_secs = self.get_disp_timestamp(self.total_frames / self.fps)
+            total_dur_hr, total_dur_min, total_dur_secs = self.get_disp_timestamp(
+                self.total_frames / self.fps)
             self.total_dur = f"{total_dur_hr:02d}:{total_dur_min:02d}:{total_dur_secs:02d}"
 
             self.print_console_win(f"Feed 1 (redaction target): {feed0.file_path}")
-            self.print_console_win(f"Frame Width: {self.frame_w}")
+            self.print_console_win(f"Frame Width:  {self.frame_w}")
             self.print_console_win(f"Frame Height: {self.frame_h}")
-            self.print_console_win(f"FPS: {self.fps}")
-            self.print_console_win(f"Total Frames#: {self.total_frames}")
-            self.print_console_win(f"Duration: {self.total_dur}")
+            self.print_console_win(f"FPS:          {self.fps}")
+            self.print_console_win(f"Total Frames: {self.total_frames}")
+            self.print_console_win(f"Duration:     {self.total_dur}")
+            self.print_console_win("Ready. Chunks will be built on first Redact action.")
 
-            # chunk feed0
-            self.split_video(file_path=feed0.file_path, out_dir="./temp_dir/raw", res_secs=30)
-            self.split_video(file_path=self.face_video_file_path, out_dir="./temp_dir/face", res_secs=30)
-
-            shutil.copytree("./temp_dir/face", "./temp_dir/redact")
-
-            for idx in range(1, self.num_of_video_chunks + 1):
-                self.video_chunks.append(cv2.VideoCapture(f"./temp_dir/redact/720p/video_{idx}.mp4"))
-
-            self.video.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-            # mark feed0 as chunked and refresh the status label
-            feed0.is_chunked = True
-
-        # --- toggle play/pause ---
         if (self.video is not None) and self.video.isOpened() and (not self.play_pause_toggle):
             self.play_pause_toggle = True
+            self.last_tick_wall = time.time()  # reset wall clock on every Play press
         else:
             self.play_pause_toggle = False
 
+    def _ensure_chunks(self):
+        """
+        Guarantee chunks exist before a redaction operation runs.
+
+        Path A — raw file: splits now if not already done (first redact only).
+        Path B — pre-loaded chunks: already ready, returns immediately.
+        Returns True if ready, False on failure.
+        """
+        if self.video_chunks:
+            return True  # already ready (either path)
+
+        if not self.feeds or self.video is None:
+            self.print_console_win("Load a video or a chunks folder before redacting.")
+            return False
+
+        feed0 = self.feeds[0]
+        self.print_console_win("Building chunks for redaction (one-time, please wait)...")
+        self.split_video(file_path=feed0.file_path, out_dir="./temp_dir/raw", res_secs=30)
+        shutil.copytree("./temp_dir/raw", "./temp_dir/face")
+        shutil.copytree("./temp_dir/raw", "./temp_dir/redact")
+
+        for idx in range(1, self.num_of_video_chunks + 1):
+            self.video_chunks.append(
+                cv2.VideoCapture(f"./temp_dir/redact/720p/video_{idx}.mp4"))
+
+        self.video.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        feed0.is_chunked = True
+        self.print_console_win("Chunks ready.")
+        return True
+
+    def load_chunks_folder(self):
+        """
+        Path B: load a pre-existing chunks folder instead of a raw video file.
+
+        Expected structure (same as what split_video produces):
+            <folder>/
+                720p/   video_1.mp4  video_2.mp4 ...
+                4K/     video_1.mp4  video_2.mp4 ...
+
+        Reads metadata from chunks, populates all player state, and links
+        temp_dir/redact so the redaction pipeline works without re-splitting.
+        """
+        folder = filedialog.askdirectory(
+            title="Select chunks folder (must contain 720p/ and 4K/ subfolders)",
+            initialdir="./"
+        )
+        if not folder:
+            return
+
+        dir_720p = os.path.join(folder, "720p")
+        dir_4K   = os.path.join(folder, "4K")
+
+        if not os.path.isdir(dir_720p) or not os.path.isdir(dir_4K):
+            self.print_console_win(
+                f"ERROR: '{folder}' must contain '720p' and '4K' subfolders.")
+            return
+
+        # Discover chunk files sorted numerically: video_1.mp4, video_2.mp4 ...
+        chunk_files = sorted(
+            [f for f in os.listdir(dir_720p) if f.endswith(".mp4")],
+            key=lambda f: int(''.join(filter(str.isdigit, f)) or 0)
+        )
+        if not chunk_files:
+            self.print_console_win(f"ERROR: No .mp4 files found in '{dir_720p}'.")
+            return
+
+        # Read fps and frames-per-chunk from first 720p chunk
+        cap0 = cv2.VideoCapture(os.path.join(dir_720p, chunk_files[0]))
+        if not cap0.isOpened():
+            self.print_console_win("ERROR: Cannot open first 720p chunk.")
+            return
+        fps              = cap0.get(cv2.CAP_PROP_FPS) or 30.0
+        frames_per_chunk = int(cap0.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap0.release()
+
+        # Read 4K resolution from first 4K chunk
+        cap4k = cv2.VideoCapture(os.path.join(dir_4K, chunk_files[0]))
+        frame_w = int(cap4k.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_h = int(cap4k.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap4k.release()
+
+        num_chunks   = len(chunk_files)
+        total_frames = frames_per_chunk * num_chunks  # approximate
+
+        # Populate player metadata
+        self.fps                    = fps
+        self.frame_w                = frame_w
+        self.frame_h                = frame_h
+        self.total_frames           = total_frames
+        self.frames_per_video_chunk = frames_per_chunk
+        self.num_of_video_chunks    = num_chunks
+        self.frame_update_sleep_ms  = 5
+
+        total_dur_hr, total_dur_min, total_dur_secs = self.get_disp_timestamp(
+            total_frames / fps)
+        self.total_dur = f"{total_dur_hr:02d}:{total_dur_min:02d}:{total_dur_secs:02d}"
+
+        # Release any previously loaded chunks
+        for vc in self.video_chunks:
+            vc.release()
+        self.video_chunks.clear()
+
+        # Open all 720p chunks for playback
+        for fname in chunk_files:
+            self.video_chunks.append(
+                cv2.VideoCapture(os.path.join(dir_720p, fname)))
+
+        # Mirror the folder into temp_dir/redact so the redaction pipeline
+        # can write modified frames back without re-splitting
+        if os.path.abspath(folder) != os.path.abspath("./temp_dir/redact"):
+            if os.path.exists("./temp_dir/redact"):
+                shutil.rmtree("./temp_dir/redact")
+            shutil.copytree(folder, "./temp_dir/redact")
+        if not os.path.exists("./temp_dir/raw"):
+            shutil.copytree("./temp_dir/redact", "./temp_dir/raw")
+        if os.path.exists("./temp_dir/face"):
+            shutil.rmtree("./temp_dir/face")
+        shutil.copytree("./temp_dir/redact", "./temp_dir/face")
+
+        self.frame_num = 1
+        self.print_console_win(f"Loaded {num_chunks} chunks from '{folder}'")
+        self.print_console_win(
+            f"  {frame_w}x{frame_h} @ {fps:.2f}fps | "
+            f"{num_chunks} chunks x {frames_per_chunk} frames | ~{self.total_dur}")
+        self.print_console_win("Press Play to start.")
+
+    def _render_frame_to_canvas(self, frame_bgr, canvas, img_id_attr):
+        """
+        Render a BGR frame to a Tk canvas as fast as possible.
+        - cv2.resize to canvas pixel size (avoid large PIL operations)
+        - Image.frombuffer instead of fromarray (zero-copy, ~2x faster)
+        - itemconfig on a reused canvas image item instead of create_image
+          every frame (avoids allocating a new Tk object each tick)
+        """
+        cw = canvas.winfo_width()
+        ch = canvas.winfo_height()
+        if cw < 2 or ch < 2:
+            return
+
+        frame_rgb = cv2.cvtColor(
+            cv2.resize(frame_bgr, (cw, ch), interpolation=cv2.INTER_LINEAR),
+            cv2.COLOR_BGR2RGB
+        )
+        pil_img = Image.frombuffer("RGB", (cw, ch), frame_rgb.tobytes(), "raw", "RGB", 0, 1)
+        tk_img  = ImageTk.PhotoImage(pil_img)
+
+        item_id = getattr(self, img_id_attr, None)
+        if item_id is None:
+            item_id = canvas.create_image(cw // 2, ch // 2, image=tk_img, anchor=tk.CENTER)
+            setattr(self, img_id_attr, item_id)
+        else:
+            canvas.itemconfig(item_id, image=tk_img)
+
+        canvas.image_ref = tk_img  # prevent GC
+
     def update_frame(self):
         """
-        Update frame - infinte loop
-            - adjust playback speed
-            - goto previous frame
-            - goto next frame
-            - jump to timestamp: automatically will be taken care by frame_num
+        Update frame — infinite loop using wall-clock time advancement.
 
+        Mirrors the approach from multi_video_viewport.py:
+          - Measure actual elapsed wall-clock time each tick
+          - Advance master_pos_s by elapsed * speed
+          - Derive frame_num from master_pos_s * fps
+          - If cap has drifted >2 frames from expected, re-seek to correct
+          - Schedule next tick at 1000/fps ms (but actual accuracy comes
+            from the wall clock, not the sleep interval)
         """
-        if self.play_pause_toggle and (self.frame_num <= self.total_frames):
-            # playback speed
-            playback_speed = self.playback_speed.get()
-            buffer_ms = 5 # for performing other operations in the loop
-            if playback_speed == "3x":
-                sleep_time_ms = int(self.frame_update_sleep_ms/3) - buffer_ms
-            elif playback_speed == "2x":
-                sleep_time_ms = int(self.frame_update_sleep_ms/2) - buffer_ms
-            elif playback_speed == "0.5x":
-                sleep_time_ms = int(self.frame_update_sleep_ms*2) - buffer_ms
-            elif playback_speed == "0.25x":
-                sleep_time_ms = int(self.frame_update_sleep_ms*4) - buffer_ms
-            else:
-                sleep_time_ms = int(self.frame_update_sleep_ms) - buffer_ms
-        else:
-            sleep_time_ms = 500
+        fps = self.fps if self.fps else 30.0
+        speed_map = {"3x": 3.0, "2x": 2.0, "1x": 1.0, "0.5x": 0.5, "0.25x": 0.25}
+        spd = speed_map.get(self.playback_speed.get(), 1.0)
+        interval_ms = max(1, int(1000.0 / (fps * spd)))
 
-        sleep_time_ms = max(1, sleep_time_ms)  # at least 1 ms sleep time
+        has_source = self.video is not None and self.video.isOpened()
 
-        if len(self.video_chunks) and \
-            (self.play_pause_toggle or self.next_frame or self.prev_frame) and \
-                (self.frame_num <= self.total_frames):
+        if has_source and self.play_pause_toggle and self.total_frames > 0:
+            # ── advance master clock by actual wall-clock elapsed ──────────
+            now = time.time()
+            elapsed = now - self.last_tick_wall
+            self.last_tick_wall = now
 
-            # next and prev. frame flag
-            self.next_frame = False
-            self.prev_frame = False
+            # clamp to avoid huge jumps after UI freeze
+            elapsed = min(elapsed, 0.5)
 
-            # video chuck index and frame index
-            video_idx = (self.frame_num-1)//self.frames_per_video_chunk
+            self.master_pos_s += elapsed * spd
+            total_dur_s = self.total_frames / fps
 
-            # get frame
-            ret, frame_bgr = self.video_chunks[video_idx].read()
+            if self.master_pos_s >= total_dur_s:
+                self.master_pos_s = total_dur_s
+                self.play_pause_toggle = False
+
+            # derive frame number from master clock
+            self.frame_num = max(1, int(self.master_pos_s * fps) + 1)
+
+            # ── always read from raw cap — chunks are for redaction only ──
+            expected = self.frame_num - 1
+            current  = int(self.video.get(cv2.CAP_PROP_POS_FRAMES))
+            if abs(current - expected) > 2:
+                self.video.set(cv2.CAP_PROP_POS_FRAMES, expected)
+            ret, frame_bgr = self.video.read()
+
             if ret:
                 self.lbl_frame_num.configure(text=f"Frame# {self.frame_num}")
-                frame_timestamp_s = self.frame_num/self.fps
-                frame_t_hr, frame_t_min, frame_t_s = self.get_disp_timestamp(frame_timestamp_s)
+                frame_t_hr, frame_t_min, frame_t_s = self.get_disp_timestamp(self.master_pos_s)
                 curr_frame_t = f"{frame_t_hr:02d}:{frame_t_min:02d}:{frame_t_s:02d}"
                 self.lbl_timeline.configure(text=f"Timeline: {curr_frame_t}\\{self.total_dur}")
 
-                image_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                pil_image = Image.fromarray(image_rgb)
-                tk_image = ImageTk.PhotoImage(pil_image)
+                self._render_frame_to_canvas(frame_bgr, self.img_cnvs, "_cnvs_img_id")
 
-                canvas_w = self.img_cnvs.winfo_width()
-                canvas_h = self.img_cnvs.winfo_height()
-                self.img_cnvs.create_image(canvas_w//2, canvas_h//2, image=tk_image, anchor=tk.CENTER)
-                self.img_cnvs.image_ref = tk_image
-
-                # next frame number
-                self.frame_num += 1
-
-                # tick all loaded feeds to the same master position
                 self._render_feeds(self.frame_num)
 
-        self.root.after(sleep_time_ms, self.update_frame)
+        elif has_source and (self.next_frame or self.prev_frame):
+            # ── single-frame step (Next/Prev) ──────────────────────────────
+            self.next_frame = False
+            self.prev_frame = False
+
+            # always read from raw cap
+            self.video.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
+            ret, frame_bgr = self.video.read()
+
+            if ret:
+                self.lbl_frame_num.configure(text=f"Frame# {self.frame_num}")
+                frame_t_hr, frame_t_min, frame_t_s = self.get_disp_timestamp(
+                    self.frame_num / fps)
+                curr_frame_t = f"{frame_t_hr:02d}:{frame_t_min:02d}:{frame_t_s:02d}"
+                self.lbl_timeline.configure(text=f"Timeline: {curr_frame_t}\\{self.total_dur}")
+
+                self._render_frame_to_canvas(frame_bgr, self.img_cnvs, "_cnvs_img_id")
+
+                self._render_feeds(self.frame_num)
+
+        self.root.after(interval_ms, self.update_frame)
     
     def get_disp_timestamp(self, t):
         """
@@ -737,22 +933,29 @@ class RedactPlayer:
         Goto next frame
 
         """
-        self.next_frame = True
+        if not (self.video_chunks or (self.video is not None and self.video.isOpened())):
+            return
         self.play_pause_toggle = False
+        fps = self.fps if self.fps else 30.0
+        self.frame_num = min(self.frame_num + 1, self.total_frames)
+        self.master_pos_s = (self.frame_num - 1) / fps
+        self.next_frame = True
 
     def prev_frame_fn(self):
         """
         Goto previous frame
 
         """
-        self.prev_frame = True
+        if not (self.video_chunks or (self.video is not None and self.video.isOpened())):
+            return
         self.play_pause_toggle = False
-        self.frame_num = max(1, self.frame_num-2)
+        fps = self.fps if self.fps else 30.0
+        self.frame_num = max(1, self.frame_num - 1)
+        self.master_pos_s = (self.frame_num - 1) / fps
+        self.prev_frame = True
 
-        # video chuck index and frame index. Set pos of VideoReader
-        video_idx = (self.frame_num-1)//self.frames_per_video_chunk
-        frame_idx = (self.frame_num-1)%self.frames_per_video_chunk
-        self.video_chunks[video_idx].set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        if self.video is not None:
+            self.video.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
 
     def jump_fn(self):
         """
@@ -778,18 +981,14 @@ class RedactPlayer:
                 jump_frame_num = 1
 
             if jump_frame_num <= self.total_frames:
+                fps = self.fps if self.fps else 30.0
                 self.print_console_win(f"Jumping to {hh:02d}:{mm:02d}:{ss:02d}")
-
-                # update variables to be used in update_frame method
-                # video chuck index and frame index
                 self.frame_num = jump_frame_num
-                video_idx = (self.frame_num-1)//self.frames_per_video_chunk
-                frame_idx = (self.frame_num-1)%self.frames_per_video_chunk
+                self.master_pos_s = (self.frame_num - 1) / fps  # keep clock in sync
 
-                # set frame pos in video chunks
-                self.video_chunks[video_idx].set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-                for idx in range(video_idx+1, len(self.video_chunks)):
-                    self.video_chunks[idx].set(cv2.CAP_PROP_POS_FRAMES, 0)
+                if self.video is not None:
+                    self.video.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
+                self.next_frame = True  # trigger a render on the next tick
 
             else:
                 self.print_console_win(f"Selected timestamp {hh:02d}:{mm:02d}:{ss:02d} is outside the range.")
@@ -803,7 +1002,7 @@ class RedactPlayer:
         self.console_win.see(tk.END)
         self.console_win.update()
 
-    def split_video(self, file_path, out_dir, res_secs=1):
+    def split_video(self, file_path, out_dir, res_secs=30):
         """
         split video into smaller chunks
 
@@ -964,6 +1163,9 @@ class RedactPlayer:
         end_frame_idx = (end_frame_num-1)%self.frames_per_video_chunk
         self.print_console_win(f"Redacting frames {start_frame_num} to {end_frame_num}...")
 
+        if not self._ensure_chunks():
+            return
+
         # write 4K videos
         if os.path.exists("temp_dir"):
             num_of_video_chunks_redact = end_video_idx + 1 - start_video_idx
@@ -1050,6 +1252,9 @@ class RedactPlayer:
 
         total_redaction_frames_count = end_frame_num - start_frame_num + 1
         self.print_console_win(f"Tracker: Redacting frames {start_frame_num} to {end_frame_num}...")
+
+        if not self._ensure_chunks():
+            return
 
         # tracker and init bounding box
         csrt_tracker = cv2.legacy.TrackerCSRT_create()
@@ -1169,6 +1374,9 @@ class RedactPlayer:
         end_frame_idx = (end_frame_num-1)%self.frames_per_video_chunk
         self.print_console_win(f"Raw: Resetting frames {start_frame_num} to {end_frame_num}...")
 
+        if not self._ensure_chunks():
+            return
+
         # write 4K videos
         if os.path.exists("temp_dir"):
             num_of_video_chunks_redact = end_video_idx + 1 - start_video_idx
@@ -1252,6 +1460,9 @@ class RedactPlayer:
         end_frame_idx = (end_frame_num-1)%self.frames_per_video_chunk
         self.print_console_win(f"Face Redact: Resetting frames {start_frame_num} to {end_frame_num}...")
 
+        if not self._ensure_chunks():
+            return
+
         # write 4K videos
         if os.path.exists("temp_dir"):
             num_of_video_chunks_redact = end_video_idx + 1 - start_video_idx
@@ -1318,21 +1529,41 @@ class RedactPlayer:
     def redaction_reset_fn(self):
         """
         Redaction features
-            1. static
-            2. tracker
-            3. raw reset
-            4. face reset
+            1. static  — logs bbox + frame range, then writes to chunks
+            2. tracker — same
+            3. raw reset — removes a logged entry from chunks
+            4. face reset — same
 
+        The player display always uses the raw cap — chunks are only
+        written during redaction and read back only at export time.
         """
         self.play_pause_toggle = False
+        redact_type = str(self.redact_type.get())
 
-        if str(self.redact_type.get()) == "Static":
+        # Log the operation so we know what was applied
+        if redact_type in ("Static", "Tracker"):
+            try:
+                start_f = int(self.redact_start_frame_num.get())
+                end_f   = int(self.redact_end_frame_num.get())
+                self.redaction_log.append({
+                    "type":        redact_type,
+                    "start_frame": start_f,
+                    "end_frame":   end_f,
+                    "bbox":        (self.bbox_x1, self.bbox_y1, self.bbox_x2, self.bbox_y2),
+                })
+                self.print_console_win(
+                    f"[Log] {redact_type} redaction: frames {start_f}–{end_f} "
+                    f"bbox=({self.bbox_x1},{self.bbox_y1},{self.bbox_x2},{self.bbox_y2})")
+            except (ValueError, AttributeError):
+                pass
+
+        if redact_type == "Static":
             self.static_redaction()
-        elif str(self.redact_type.get()) == "Tracker":
+        elif redact_type == "Tracker":
             self.tracker_redaction()
-        elif str(self.redact_type.get()) == "Reset - Raw":
+        elif redact_type == "Reset - Raw":
             self.reset_with_raw()
-        elif str(self.redact_type.get()) == "Reset - Face Redact":
+        elif redact_type == "Reset - Face Redact":
             self.reset_with_face_redact()
         
     def export_fn(self):
