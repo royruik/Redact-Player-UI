@@ -2640,6 +2640,46 @@ class RedactPlayerQt(QMainWindow):
         for feed, spin in zip(self.feeds, self._offset_spins):
             spin.setValue(feed.offset_s)
 
+        # Apply crop to viewport — same logic as _set_sync_point
+        synced_feeds = [f for f in self.feeds if f.label in alert_times]
+        if synced_feeds:
+            # sync_frame = frame at which the alert fires for each feed
+            for feed in synced_feeds:
+                feed.sync_frame = int(alert_times[feed.label] * max(feed.fps, 1))
+
+            min_dur_s = min(
+                (feed.total_frames - feed.sync_frame) / max(feed.fps, 1)
+                for feed in synced_feeds)
+
+            for feed in synced_feeds:
+                feed.crop_start_frame = feed.sync_frame
+                feed.crop_end_frame   = feed.sync_frame + int(min_dur_s * feed.fps)
+                feed.is_cropped       = True
+
+            # Reset master clock to start of cropped range
+            self.master_pos_s = 0.0
+            self.frame_num    = max(1, self.feeds[0].crop_start_frame)
+            self.scrubber.setRange(self.feeds[0].crop_start_frame,
+                                   self.feeds[0].crop_end_frame)
+            self.scrubber.setValue(self.feeds[0].crop_start_frame)
+            self.lbl_time.setText(f"00:00:00 / {FeedState.fmt_time(min_dur_s)}")
+
+            # Seek each feed to its crop start and refresh the per-feed bar
+            for i, feed in enumerate(self.feeds):
+                if not feed.is_cropped:
+                    continue
+                feed.current_frame_num = feed.crop_start_frame
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
+                ret, img = feed.cap.read()
+                if ret and i < len(self.feed_canvases):
+                    self.feed_canvases[i].display_frame(img)
+                    self.feed_canvases[i]._update_feed_bar()
+
+            self._update_crop_preview()
+            self._rebuild_sync_offsets()
+            self._refresh_sync_panel()
+            self.log(f"Audio sync applied. Viewport cropped to {min_dur_s:.1f}s per feed.")
+
         self._audio_result_lbl.setText(
             "Audio synced via alert spike.  " + "  ".join(result_lines))
         self.log("Audio sync complete.")
