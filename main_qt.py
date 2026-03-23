@@ -2076,7 +2076,12 @@ class RedactPlayerQt(QMainWindow):
     # ── Per-feed scrub / sync-mark ──────────────────────────────────────────
 
     def _on_feed_scrub(self, feed_id: int, frame: int):
-        """Seek one feed to a specific frame.  Primary feed also updates master clock."""
+        """Seek one feed to a specific frame, keeping each feed's play-position independent.
+
+        Primary feed  → updates master clock so play resumes from here.
+        Secondary feed → recalculates offset_s so its scrubbed position is
+                         preserved when the master clock resumes playback.
+        """
         feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
         if not feed: return
         self.is_playing = False; self.btn_play.setText("▶")
@@ -2086,8 +2091,9 @@ class RedactPlayerQt(QMainWindow):
         ret, img = feed.cap.read()
         if ret and feed_id < len(self.feed_canvases):
             self.feed_canvases[feed_id].display_frame(img)
-        # Keep master clock in sync with primary feed so play starts from here
+
         if feed_id == 0:
+            # Primary: move master clock to match
             fps = feed.fps if feed.fps else 30.0
             self.frame_num    = frame
             self.master_pos_s = frame / fps
@@ -2096,6 +2102,15 @@ class RedactPlayerQt(QMainWindow):
             self.scrubber.blockSignals(False)
             self.lbl_time.setText(
                 f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
+        else:
+            # Secondary: adjust offset so this feed plays from `frame` when
+            # master resumes.  Formula derived from _on_tick:
+            #   target_frame = int((master_pos_s - offset_s) * fps) + s_start
+            # → offset_s = master_pos_s - (frame - s_start) / fps
+            fps    = feed.fps if feed.fps else 30.0
+            s_start = feed.crop_start_frame if feed.is_cropped else 0
+            feed.offset_s = self.master_pos_s - (frame - s_start) / fps
+
         if hasattr(self,"_sync_status_layout"): self._refresh_sync_panel()
 
     def _on_feed_sync_mark(self, feed_id: int):
