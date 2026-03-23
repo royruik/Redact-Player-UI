@@ -439,9 +439,9 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             lambda: self.scrubRequested.emit(self.feed.feed_id,
                 min(self._eff_end()-1, self.feed.current_frame_num+1)))
 
-        self._lbl_pos = QLabel("0")
+        self._lbl_pos = QLabel("F0  00:00:00")
         self._lbl_pos.setStyleSheet(
-            "color:#888;font-size:8pt;font-family:'Courier New';min-width:38px;")
+            "color:#888;font-size:8pt;font-family:'Courier New';min-width:110px;")
         self._lbl_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._btn_sync = _fbtn("◎","Mark sync point for this feed")
@@ -495,7 +495,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     def _update_feed_bar(self):
         fn  = self.feed.current_frame_num
         ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
-        self._lbl_pos.setText(ts)
+        self._lbl_pos.setText(f"F{fn}  {ts}")
         # update scrubber range to reflect current crop
         start = self.feed.crop_start_frame
         end   = self._eff_end()
@@ -917,7 +917,7 @@ class RedactPlayerQt(QMainWindow):
 
         self.lbl_time = QLabel("00:00:00 / 00:00:00")
         self.lbl_time.setObjectName("timelineTime")
-        lay.addWidget(self.lbl_time)
+        self.lbl_time.hide()   # timestamp shown on per-feed bars instead
 
         self.scrubber = QSlider(Qt.Orientation.Horizontal)
         self.scrubber.setRange(0, 1)
@@ -925,9 +925,9 @@ class RedactPlayerQt(QMainWindow):
         self.scrubber.sliderPressed.connect(lambda: setattr(self, '_scrubbing', True))
         self.scrubber.sliderReleased.connect(self._on_scrubber_released)
         self.scrubber.valueChanged.connect(self._on_scrubber_moved)
-        lay.addWidget(self.scrubber, stretch=1)
         self.scrubber.hide()   # hidden — position tracked internally; per-feed scrubbers used instead
 
+        lay.addStretch(1)      # push buttons to centre
         ctrl = QWidget(); ctrl.setObjectName("timelineBar")
         cl   = QHBoxLayout(ctrl)
         cl.setContentsMargins(12, 0, 12, 0); cl.setSpacing(4)
@@ -953,6 +953,7 @@ class RedactPlayerQt(QMainWindow):
         cl.addWidget(self.speed_box)
 
         lay.addWidget(ctrl)
+        lay.addStretch(1)      # balance left stretch so buttons stay centred
         return bar
 
     def _build_right_panel(self):
