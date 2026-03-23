@@ -1611,13 +1611,16 @@ class RedactPlayerQt(QMainWindow):
     # ── scrubber ──
 
     def _on_scrubber_moved(self, val):
-        if self._scrubbing and self.total_frames:
-            fps = self.fps if self.fps else 30.0
-            self.frame_num    = max(0, min(val, self.total_frames))
-            self.master_pos_s = self.frame_num / fps
-            # Only update the label while dragging; defer frame decoding to release
-            self.lbl_time.setText(
-                f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
+        if not self.total_frames:
+            return
+        fps = self.fps if self.fps else 30.0
+        self.frame_num    = max(0, min(val, self.total_frames))
+        self.master_pos_s = self.frame_num / fps
+        self.lbl_time.setText(
+            f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
+        # During drag defer frame decoding to release; for click/keyboard render now
+        if not self._scrubbing and self.feeds:
+            self._render_current_frame()
 
     def _on_scrubber_released(self):
         self._scrubbing   = False
