@@ -1582,10 +1582,12 @@ class RedactPlayerQt(QMainWindow):
 
             # ── secondary feeds ────────────────────────────────────────
             for i, feed in enumerate(self.feeds[1:], 1):
-                local_s      = self.master_pos_s  # offset already baked in via crop_start
+                # Apply feed.offset_s: positive = this feed starts later,
+                # so we subtract it to get its local playback position.
+                local_s      = self.master_pos_s - feed.offset_s
                 s_start      = feed.crop_start_frame if feed.is_cropped else 0
-                target_frame = max(s_start, min(int(local_s * feed.fps) + s_start,
-                                               feed.total_frames - 1))
+                target_frame = max(0, min(int(local_s * feed.fps) + s_start,
+                                          feed.total_frames - 1))
                 cur          = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
                 if abs(cur - target_frame) > 1:
                     feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
