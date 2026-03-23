@@ -926,6 +926,7 @@ class RedactPlayerQt(QMainWindow):
         self.scrubber.sliderReleased.connect(self._on_scrubber_released)
         self.scrubber.valueChanged.connect(self._on_scrubber_moved)
         lay.addWidget(self.scrubber, stretch=1)
+        self.scrubber.hide()   # hidden — position tracked internally; per-feed scrubbers used instead
 
         ctrl = QWidget(); ctrl.setObjectName("timelineBar")
         cl   = QHBoxLayout(ctrl)
@@ -2075,7 +2076,7 @@ class RedactPlayerQt(QMainWindow):
     # ── Per-feed scrub / sync-mark ──────────────────────────────────────────
 
     def _on_feed_scrub(self, feed_id: int, frame: int):
-        """Seek one feed to a specific frame without touching master clock."""
+        """Seek one feed to a specific frame.  Primary feed also updates master clock."""
         feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
         if not feed: return
         self.is_playing = False; self.btn_play.setText("▶")
@@ -2085,6 +2086,16 @@ class RedactPlayerQt(QMainWindow):
         ret, img = feed.cap.read()
         if ret and feed_id < len(self.feed_canvases):
             self.feed_canvases[feed_id].display_frame(img)
+        # Keep master clock in sync with primary feed so play starts from here
+        if feed_id == 0:
+            fps = feed.fps if feed.fps else 30.0
+            self.frame_num    = frame
+            self.master_pos_s = frame / fps
+            self.scrubber.blockSignals(True)
+            self.scrubber.setValue(frame)
+            self.scrubber.blockSignals(False)
+            self.lbl_time.setText(
+                f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
         if hasattr(self,"_sync_status_layout"): self._refresh_sync_panel()
 
     def _on_feed_sync_mark(self, feed_id: int):
