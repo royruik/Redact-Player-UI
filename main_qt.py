@@ -460,10 +460,10 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         self._btn_export.clicked.connect(
             lambda: self.exportRequested.emit(self.feed.feed_id))
 
+        fbl.addWidget(self._lbl_pos)
         fbl.addWidget(self._btn_prev)
         fbl.addWidget(self._feed_scrubber, stretch=1)
         fbl.addWidget(self._btn_next)
-        fbl.addWidget(self._lbl_pos)
         fbl.addWidget(self._btn_sync)
         fbl.addWidget(self._btn_export)
         self._feed_bar.setFixedHeight(28)
@@ -2165,6 +2165,7 @@ class RedactPlayerQt(QMainWindow):
 
         # Seek all feeds to their crop start and show the first cropped frame
         for i, feed in enumerate(self.feeds):
+            feed.current_frame_num = feed.crop_start_frame   # keep label in sync
             feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
             ret, img = feed.cap.read()
             if ret and i < len(self.feed_canvases):
