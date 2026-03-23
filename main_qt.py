@@ -1370,6 +1370,12 @@ class RedactPlayerQt(QMainWindow):
                 item.widget().setParent(None)
         self.feed_canvases.clear()
 
+        # Reset all possible row/column stretches so removing a feed
+        # (e.g. 2-feed 1×2 → 1-feed 1×1) doesn't leave stale stretches
+        # that keep the remaining canvas pinned to a fraction of the space.
+        for r in range(2): self.viewport_layout.setRowStretch(r, 0)
+        for c in range(2): self.viewport_layout.setColumnStretch(c, 0)
+
         n = len(self.feeds)
         if n == 0:
             ph = QLabel("Use  ＋ Add Feed  or  ⊞ Load Chunks  to load a video")
