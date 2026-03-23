@@ -342,14 +342,16 @@ void main() {
 # ----------------------------------------------------------------------------
 
 
-class FeedCanvas(QOpenGLWidget):
-    """
-    OpenGL-accelerated video frame display widget.
+# On macOS, skip OpenGL entirely and use a plain QLabel fallback.
+# Roy's OpenGL shaders use GLSL 330 core which macOS restricts.
+_USE_GL = (sys.platform != "darwin")
 
-    API kept identical to the old QLabel version:
-      display_frame(frame_bgr)  — accepts a numpy BGR array, updates display
-      bboxSelected signal       — emitted on mouse drag release (primary only)
-      removeRequested signal    — emitted when ✕ button clicked
+
+class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
+    """
+    Video frame display widget.
+    On Windows/Linux: OpenGL-accelerated via QOpenGLWidget + GLSL shaders.
+    On macOS: plain QLabel + QPainter fallback (identical public API).
     """
     bboxSelected       = pyqtSignal(int, int, int, int)
     removeRequested    = pyqtSignal(int)
@@ -365,17 +367,21 @@ class FeedCanvas(QOpenGLWidget):
         self.setMinimumSize(160, 90)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-        self._gl_ready = False  # True after initializeGL completes
+        # ── macOS fallback state ──────────────────────────────────────────
+        if not _USE_GL:
+            self._last_pixmap: QPixmap | None = None
+            self.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        # pending frame — set by display_frame(), consumed by paintGL()
+        # ── GL state (Windows/Linux only) ─────────────────────────────────
+        self._gl_ready = False
         self._pending_frame: np.ndarray | None = None
-        self._tex_id        = None   # GL texture handle
-        self._tex_w         = 0      # current texture allocation size
-        self._tex_h         = 0
-        self._shader        = None   # QOpenGLShaderProgram
-        self._vao           = None
-        self._vbo           = None
-        self._has_frame     = False  # True once first frame uploaded
+        self._tex_id  = None
+        self._tex_w   = 0
+        self._tex_h   = 0
+        self._shader  = None
+        self._vao     = None
+        self._vbo     = None
+        self._has_frame = False
 
         # bbox drag state (primary feed only)
         self._drag_start: QPoint | None = None
@@ -466,7 +472,17 @@ class FeedCanvas(QOpenGLWidget):
     # ── public API ────────────────────────────────────────────────────────────
 
     def display_frame(self, frame_bgr: np.ndarray):
-        self._pending_frame = frame_bgr
+        if not _USE_GL:
+            # macOS: convert BGR → QPixmap and store for paintEvent
+            h, w = frame_bgr.shape[:2]
+            rgb   = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            qimg  = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
+            self._last_pixmap = QPixmap.fromImage(qimg).scaled(
+                self.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+        else:
+            self._pending_frame = frame_bgr
         self.update()
         self._update_feed_bar()
 
@@ -502,9 +518,10 @@ class FeedCanvas(QOpenGLWidget):
         self._feed_bar.update()
 
 
-    # ── GL lifecycle ─────────────────────────────────────────────────────────
+    # ── GL lifecycle (Windows/Linux only — skipped on macOS) ─────────────────
 
     def initializeGL(self):
+        if not _USE_GL: return
         """Called once by Qt after the GL context is created."""
         self._gl_ready = False   # set True only when fully initialised
         glClearColor(0.05, 0.05, 0.07, 1.0)   # near-black background
@@ -556,7 +573,7 @@ class FeedCanvas(QOpenGLWidget):
         self._gl_ready = True   # all GL objects allocated — safe to paintGL
 
     def resizeGL(self, w: int, h: int):
-        if not getattr(self, '_gl_ready', False):
+        if not _USE_GL or not getattr(self, '_gl_ready', False):
             return
         glViewport(0, 0, w, h)
         self._update_quad(w, h)
@@ -599,9 +616,9 @@ class FeedCanvas(QOpenGLWidget):
             glBindBuffer(GL_ARRAY_BUFFER, 0)
 
     def paintGL(self):
-        """Called by Qt each time the widget needs repainting."""
-        if not getattr(self, '_gl_ready', False):
-            return   # initializeGL not yet complete
+        """Called by Qt each time the widget needs repainting (GL mode only)."""
+        if not _USE_GL or not getattr(self, '_gl_ready', False):
+            return
 
         glClear(GL_COLOR_BUFFER_BIT)
 
@@ -680,6 +697,39 @@ class FeedCanvas(QOpenGLWidget):
         super().resizeEvent(event)
         self._remove_btn.move(self.width()-28, 6)
         self._feed_bar.setGeometry(0, self.height()-28, self.width(), 28)
+
+    # ── macOS QPainter fallback ───────────────────────────────────────────
+    def paintEvent(self, event):
+        if _USE_GL:
+            super().paintEvent(event)
+            return
+        # Draw frame pixmap centred, then text overlays
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(8, 8, 14))
+        if self._last_pixmap:
+            x = (self.width()  - self._last_pixmap.width())  // 2
+            y = (self.height() - self._last_pixmap.height()) // 2
+            painter.drawPixmap(x, y, self._last_pixmap)
+
+        def _shadow(px, py, text, color, size=9):
+            painter.setFont(QFont("Courier New", size, QFont.Weight.Bold))
+            painter.setPen(QColor(0, 0, 0, 180))
+            painter.drawText(px + 1, py + 1, text)
+            painter.setPen(QColor(color))
+            painter.drawText(px, py, text)
+
+        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
+        _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
+        ts  = FeedState.fmt_time(self.feed.current_frame_num / max(self.feed.fps, 1))
+        tot = FeedState.fmt_time(self.feed.duration_s)
+        _shadow(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
+        if self.is_primary:
+            _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
+        if self._bbox_rect:
+            painter.setPen(QPen(QColor(232, 255, 71), 2))
+            painter.setBrush(QColor(232, 255, 71, 15))
+            painter.drawRect(self._bbox_rect)
+        painter.end()
 
     def enterEvent(self, event): self._remove_btn.show()
     def leaveEvent(self, event): self._remove_btn.hide()
@@ -775,6 +825,8 @@ class RedactPlayerQt(QMainWindow):
         self._last_rendered_frame: int = -1
 
         self._temp_files: list[str] = []  # temp dirs for Unicode path copies
+        self._mic_wav_path: str | None = None
+        self._mic_audio_offset_s: float = 0.0
 
         # ── face model (lazy) ──
         self._yolo_model = None
@@ -1071,6 +1123,54 @@ class RedactPlayerQt(QMainWindow):
         btn_apply.setObjectName("btnSecondary")
         btn_apply.clicked.connect(self._apply_offsets)
         lay.addWidget(btn_apply)
+        lay.addWidget(self._divider())
+
+        # ── Audio Sync ──────────────────────────────────────────────────
+        lay.addWidget(self._section_title("Audio Sync"))
+        info_audio = QLabel(
+            "Load a .wav file for each video feed and the mic .wav. "
+            "Click DETECT ALERT to find the alert spike in each file "
+            "and compute sync offsets automatically.")
+        info_audio.setWordWrap(True)
+        info_audio.setStyleSheet("color:#555;font-size:10px;")
+        lay.addWidget(info_audio)
+
+        # Per-feed wav rows (built dynamically in _rebuild_audio_rows)
+        self._audio_rows_layout = QVBoxLayout()
+        self._audio_rows_layout.setSpacing(4)
+        lay.addLayout(self._audio_rows_layout)
+
+        # Mic wav row
+        mic_row = QHBoxLayout()
+        mic_lbl = QLabel("Mic.wav")
+        mic_lbl.setStyleSheet("color:#47d4ff;font-size:10px;min-width:60px;")
+        self._mic_path_lbl = QLabel("not loaded")
+        self._mic_path_lbl.setStyleSheet("color:#555;font-size:9px;")
+        self._mic_path_lbl.setWordWrap(True)
+        btn_mic = QPushButton("…")
+        btn_mic.setFixedWidth(26)
+        btn_mic.setObjectName("btnSecondary")
+        btn_mic.clicked.connect(self._load_mic_wav)
+        mic_row.addWidget(mic_lbl)
+        mic_row.addWidget(self._mic_path_lbl, stretch=1)
+        mic_row.addWidget(btn_mic)
+        lay.addLayout(mic_row)
+
+        self._audio_result_lbl = QLabel("")
+        self._audio_result_lbl.setWordWrap(True)
+        self._audio_result_lbl.setStyleSheet("color:#47d4ff;font-size:10px;")
+        lay.addWidget(self._audio_result_lbl)
+
+        btn_detect = QPushButton("◉  DETECT ALERT & SYNC AUDIO")
+        btn_detect.setObjectName("btnPrimary")
+        btn_detect.clicked.connect(self._audio_sync)
+        lay.addWidget(btn_detect)
+
+        btn_export_audio = QPushButton("↑  EXPORT WITH AUDIO")
+        btn_export_audio.setObjectName("btnSecondary")
+        btn_export_audio.clicked.connect(self._export_all_with_audio)
+        lay.addWidget(btn_export_audio)
+
         lay.addStretch()
 
         self.tab_stack.addWidget(scroll)
@@ -1136,6 +1236,8 @@ class RedactPlayerQt(QMainWindow):
         self._rebuild_viewport()
         self._rebuild_sync_offsets()
         self._rebuild_feed_chips()
+        if hasattr(self, "_audio_rows_layout"):
+            self._rebuild_audio_rows()
 
         # Pre-warm: show first frame immediately
         QTimer.singleShot(80, lambda: self._show_first_frame(feed))
@@ -1239,6 +1341,8 @@ class RedactPlayerQt(QMainWindow):
         self._rebuild_viewport()
         self._rebuild_sync_offsets()
         self._rebuild_feed_chips()
+        if hasattr(self, "_audio_rows_layout"):
+            self._rebuild_audio_rows()
 
     def _show_first_frame(self, feed):
         feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
@@ -2309,6 +2413,283 @@ class RedactPlayerQt(QMainWindow):
                 return dt_at_zero
         feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         return None
+
+
+    # ------------------------------------------------------------------ #
+    #  Audio Sync
+    # ------------------------------------------------------------------ #
+
+    def _rebuild_audio_rows(self):
+        """Rebuild per-feed wav load buttons in the SYNC tab."""
+        if not hasattr(self, "_audio_rows_layout"):
+            return
+        while self._audio_rows_layout.count():
+            item = self._audio_rows_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
+        for feed in self.feeds:
+            row = QWidget()
+            rl  = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(4)
+
+            color = colors[feed.feed_id % 4]
+            lbl   = QLabel(f"<span style='color:{color}'>●</span> {feed.label}")
+            lbl.setTextFormat(Qt.TextFormat.RichText)
+            lbl.setStyleSheet("font-size:10px;min-width:80px;")
+
+            path_lbl = QLabel(
+                os.path.basename(feed.audio_path) if feed.audio_path else "no .wav")
+            path_lbl.setStyleSheet("color:#555;font-size:9px;")
+            path_lbl.setWordWrap(True)
+
+            btn = QPushButton("…")
+            btn.setFixedWidth(26)
+            btn.setObjectName("btnSecondary")
+            btn.clicked.connect(
+                lambda _, fid=feed.feed_id, pl=path_lbl: self._load_feed_wav(fid, pl))
+
+            rl.addWidget(lbl)
+            rl.addWidget(path_lbl, stretch=1)
+            rl.addWidget(btn)
+            self._audio_rows_layout.addWidget(row)
+
+    def _load_feed_wav(self, feed_id: int, path_lbl):
+        """Open file dialog to attach a .wav to one feed."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"Select .wav for Feed {feed_id+1}", "./", "WAV files (*.wav)")
+        if not path:
+            return
+        feed = next((f for f in self.feeds if f.feed_id == feed_id), None)
+        if feed:
+            feed.audio_path = path
+            path_lbl.setText(os.path.basename(path))
+            self.log(f"Feed {feed_id+1} audio: {path}")
+
+    def _load_mic_wav(self):
+        """Open file dialog to load the standalone mic .wav."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Mic.wav", "./", "WAV files (*.wav)")
+        if not path:
+            return
+        self._mic_wav_path = path
+        self._mic_path_lbl.setText(os.path.basename(path))
+        self.log(f"Mic audio: {path}")
+
+    def _find_alert_time(self, wav_path: str, search_minutes: float = 5.0):
+        """
+        Find the alert trigger event in a .wav file.
+        Loads only the first search_minutes, computes RMS energy envelope,
+        and returns the time in seconds of the first major energy spike.
+        Returns None if no spike found.
+        """
+        import wave
+        try:
+            import numpy as np
+        except ImportError:
+            self.log("numpy not found — run: pip install numpy"); return None
+
+        try:
+            with wave.open(wav_path, "rb") as wf:
+                sr         = wf.getframerate()
+                n_ch       = wf.getnchannels()
+                samp_w     = wf.getsampwidth()
+                max_frames = int(sr * search_minutes * 60)
+                n_frames   = min(wf.getnframes(), max_frames)
+                raw        = wf.readframes(n_frames)
+        except Exception as e:
+            self.log(f"  Could not open {os.path.basename(wav_path)}: {e}")
+            return None
+
+        fmt = {1: "b", 2: "h", 4: "i"}.get(samp_w)
+        if fmt is None:
+            self.log(f"  Unsupported sample width {samp_w}"); return None
+
+        n_samples = len(raw) // (samp_w * n_ch)
+        samples   = np.frombuffer(raw, dtype=np.dtype(f"<{fmt}")).astype(np.float32)
+        if n_ch > 1:
+            samples = samples[:n_samples * n_ch].reshape(-1, n_ch).mean(axis=1)
+        else:
+            samples = samples[:n_samples]
+
+        peak = np.max(np.abs(samples))
+        if peak > 0:
+            samples /= peak
+
+        # RMS energy envelope with ~50ms windows
+        win    = max(1, int(sr * 0.05))
+        pad    = (win - len(samples) % win) % win
+        padded = np.concatenate([samples, np.zeros(pad)])
+        frames = padded.reshape(-1, win)
+        rms    = np.sqrt(np.mean(frames ** 2, axis=1))
+
+        # Find first window at 90% of max energy (the alert spike)
+        threshold = 0.90 * rms.max()
+        hits      = np.where(rms >= threshold)[0]
+        if len(hits) == 0:
+            threshold = 0.70 * rms.max()
+            hits      = np.where(rms >= threshold)[0]
+        if len(hits) == 0:
+            return None
+
+        return float(hits[0] * win) / sr
+
+    def _audio_sync(self):
+        """
+        Detect the alert spike in every loaded .wav and compute
+        offsets so all audio aligns at that event.
+        """
+        self._switch_tab("LOG")
+        self.log("--- Audio sync: detecting alert spikes ---")
+        QApplication.processEvents()
+
+        wav_files: dict = {}
+        for feed in self.feeds:
+            if feed.audio_path:
+                wav_files[feed.label] = ("feed", feed, feed.audio_path)
+            else:
+                self.log(f"  WARNING: Feed {feed.feed_id+1} ({feed.label}) "
+                         "has no .wav — skipping.")
+
+        if self._mic_wav_path:
+            wav_files["Mic.wav"] = ("mic", None, self._mic_wav_path)
+        else:
+            self.log("  WARNING: Mic.wav not loaded.")
+
+        if not wav_files:
+            self.log("No .wav files loaded."); return
+
+        alert_times: dict = {}
+        for label, (kind, feed, path) in wav_files.items():
+            self.log(f"  Scanning {label}…")
+            QApplication.processEvents()
+            t = self._find_alert_time(path)
+            if t is None:
+                self.log(f"    No alert detected in {label}.")
+            else:
+                self.log(f"    Alert at {t:.3f}s  ({FeedState.fmt_time(t)})")
+                alert_times[label] = t
+
+        if not alert_times:
+            self.log("Could not detect alert in any file."); return
+
+        # Reference = first feed that has a detected alert
+        ref_label = None
+        for feed in self.feeds:
+            if feed.label in alert_times:
+                ref_label = feed.label; break
+        if ref_label is None:
+            ref_label = next(iter(alert_times))
+        ref_t = alert_times[ref_label]
+        self.log(f"Reference: {ref_label} alert at {ref_t:.3f}s")
+
+        result_lines = []
+        for feed in self.feeds:
+            if feed.label not in alert_times:
+                continue
+            diff = alert_times[feed.label] - ref_t
+            feed.offset_s = diff
+            feed.audio_offset_s = diff
+            result_lines.append(f"F{feed.feed_id+1}: {diff:+.3f}s")
+            self.log(f"  {feed.label} offset = {diff:+.3f}s")
+
+        if "Mic.wav" in alert_times:
+            mic_diff = alert_times["Mic.wav"] - ref_t
+            self._mic_audio_offset_s = mic_diff
+            result_lines.append(f"Mic: {mic_diff:+.3f}s")
+            self.log(f"  Mic.wav offset = {mic_diff:+.3f}s")
+
+        for feed, spin in zip(self.feeds, self._offset_spins):
+            spin.setValue(feed.offset_s)
+
+        self._audio_result_lbl.setText(
+            "Audio synced via alert spike.  " + "  ".join(result_lines))
+        self.log("Audio sync complete.")
+        self._switch_tab("SYNC")
+
+    def _export_all_with_audio(self):
+        """Export all feeds as .mp4 with aligned wav, plus trimmed mic wav."""
+        if not self.feeds:
+            self.log("No feeds loaded."); return
+        out_dir = QFileDialog.getExistingDirectory(self, "Select output folder", "./")
+        if not out_dir: return
+
+        for feed in self.feeds:
+            self._export_feed_with_audio(feed, out_dir)
+        if self._mic_wav_path:
+            self._export_mic_wav(out_dir)
+        self.log("All exports complete.")
+
+    def _export_feed_with_audio(self, feed, out_dir: str):
+        """Export one feed as 4K .mp4 with wav muxed in, respecting crop."""
+        base     = os.path.splitext(os.path.basename(feed.file_path))[0]
+        out_path = os.path.join(out_dir, base + "_synced.mp4")
+        try:
+            cmd = self._ffmpeg_cmd("-y")
+        except FileNotFoundError as e:
+            self.log(str(e)); return
+
+        crop_start_s = feed.crop_start_frame / max(feed.fps, 1) if feed.is_cropped else 0.0
+        crop_dur_s   = None
+        if feed.is_cropped and feed.crop_end_frame > 0:
+            crop_dur_s = (feed.crop_end_frame - feed.crop_start_frame) / max(feed.fps, 1)
+
+        if crop_start_s > 0:
+            cmd += ["-ss", f"{crop_start_s:.6f}"]
+        cmd += ["-i", feed.file_path]
+
+        audio_path   = getattr(feed, "audio_path", None)
+        has_audio    = bool(audio_path and os.path.exists(audio_path))
+        audio_offset = getattr(feed, "audio_offset_s", 0.0)
+
+        if has_audio:
+            wav_start = max(0.0, crop_start_s + audio_offset)
+            cmd += ["-ss", f"{wav_start:.6f}", "-i", audio_path]
+
+        if crop_dur_s is not None:
+            cmd += ["-t", f"{crop_dur_s:.6f}"]
+
+        if has_audio:
+            cmd += ["-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out_path]
+        else:
+            cmd += ["-c", "copy", out_path]
+
+        self.log(f"Exporting {feed.label} with audio…")
+        QApplication.processEvents()
+        try:
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.log(f"  → {out_path}")
+        except subprocess.CalledProcessError as e:
+            self.log(f"  FAIL: {e.stderr.decode(errors='replace')}")
+
+    def _export_mic_wav(self, out_dir: str):
+        """Trim and export the mic .wav aligned to the sync window."""
+        if not self._mic_wav_path: return
+        base     = os.path.splitext(os.path.basename(self._mic_wav_path))[0]
+        out_path = os.path.join(out_dir, base + "_synced.wav")
+
+        mic_offset = getattr(self, "_mic_audio_offset_s", 0.0)
+        dur_s      = None
+        ref_start  = 0.0
+        if self.feeds and self.feeds[0].is_cropped:
+            ref_start = self.feeds[0].crop_start_frame / max(self.feeds[0].fps, 1)
+            if self.feeds[0].crop_end_frame > 0:
+                dur_s = ((self.feeds[0].crop_end_frame - self.feeds[0].crop_start_frame)
+                         / max(self.feeds[0].fps, 1))
+
+        wav_start = max(0.0, ref_start + mic_offset)
+        try:
+            cmd = self._ffmpeg_cmd("-y", "-ss", f"{wav_start:.6f}",
+                                   "-i", self._mic_wav_path)
+            if dur_s:
+                cmd += ["-t", f"{dur_s:.6f}"]
+            cmd += ["-c", "copy", out_path]
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.log(f"Mic wav exported → {out_path}")
+        except subprocess.CalledProcessError as e:
+            self.log(f"Mic export FAIL: {e.stderr.decode(errors='replace')}")
 
     # ------------------------------------------------------------------ #
     #  Helpers
