@@ -2584,117 +2584,266 @@ class RedactPlayerQt(QMainWindow):
 
         return float(hits[0] * win) / sr
 
+    def _load_audio_mono(self, wav_path: str, target_sr: int = 8000,
+                         max_seconds: float = 600.0):
+        """
+        Load a WAV file, mix to mono float32, and downsample to target_sr.
+        Only the first max_seconds of audio is loaded to keep memory use low.
+        Returns (samples_float32, target_sr) or None on error.
+        """
+        import wave
+        try:
+            import numpy as np
+        except ImportError:
+            return None
+        try:
+            with wave.open(wav_path, "rb") as wf:
+                sr      = wf.getframerate()
+                n_ch    = wf.getnchannels()
+                samp_w  = wf.getsampwidth()
+                n_max   = int(sr * max_seconds)
+                n_read  = min(wf.getnframes(), n_max)
+                raw     = wf.readframes(n_read)
+        except Exception as e:
+            self.log(f"  Cannot open {os.path.basename(wav_path)}: {e}")
+            return None
+
+        fmt = {1: "b", 2: "h", 4: "i"}.get(samp_w)
+        if fmt is None:
+            self.log(f"  Unsupported sample width {samp_w} in {os.path.basename(wav_path)}")
+            return None
+
+        n_samp  = len(raw) // (samp_w * n_ch)
+        samples = np.frombuffer(raw, dtype=np.dtype(f"<{fmt}")).astype(np.float32)
+        if n_ch > 1:
+            samples = samples[: n_samp * n_ch].reshape(-1, n_ch).mean(axis=1)
+        else:
+            samples = samples[:n_samp]
+
+        # Downsample via linear interpolation (cheap, good enough for sync)
+        if sr != target_sr:
+            n_out   = max(1, int(len(samples) * target_sr / sr))
+            samples = np.interp(
+                np.linspace(0, len(samples) - 1, n_out),
+                np.arange(len(samples)),
+                samples,
+            ).astype(np.float32)
+
+        return samples, target_sr
+
+    def _xcorr_offset(self, ref: "np.ndarray", tgt: "np.ndarray",
+                      sr: int, max_offset_s: float = 600.0):
+        """
+        Find the time by which *tgt* is delayed relative to *ref* using
+        FFT cross-correlation on identical (or near-identical) audio content.
+
+        Returns (offset_s, confidence):
+          offset_s > 0  →  tgt started later than ref
+          offset_s < 0  →  tgt started earlier than ref
+          confidence    ∈ [0, 1]; values above ~0.15 indicate a reliable match
+        """
+        import numpy as np
+
+        max_lag = min(int(max_offset_s * sr), max(len(ref), len(tgt)))
+
+        # Zero-mean + RMS-normalise each signal for amplitude-agnostic correlation
+        def prep(x: "np.ndarray") -> "np.ndarray":
+            x = x - x.mean()
+            rms = float(np.sqrt(np.mean(x ** 2)))
+            return x / (rms + 1e-9)
+
+        ref_p = prep(ref)
+        tgt_p = prep(tgt)
+
+        # FFT length — next power of two large enough for full correlation
+        n     = len(ref_p) + len(tgt_p)
+        n_fft = 1 << (n - 1).bit_length()
+
+        corr = np.fft.irfft(
+            np.fft.rfft(ref_p, n=n_fft) * np.conj(np.fft.rfft(tgt_p, n=n_fft))
+        )
+
+        # Build a view centred at lag=0: indices cover −max_lag … +max_lag
+        # corr[k]         → lag +k  (tgt delayed by k samples)
+        # corr[n_fft − k] → lag −k  (tgt advanced by k samples)
+        neg_half = corr[n_fft - max_lag :]        # lags −max_lag … −1
+        pos_half = corr[: max_lag + 1]            # lags  0 … +max_lag
+        centered = np.concatenate([neg_half, pos_half])
+
+        peak_idx    = int(np.argmax(np.abs(centered)))
+        lag_samples = peak_idx - max_lag           # signed lag in samples
+
+        # Normalised confidence (Pearson-style, clamped to [0, 1])
+        denom      = float(np.sqrt(np.sum(ref_p ** 2) * np.sum(tgt_p ** 2)))
+        confidence = float(np.abs(centered[peak_idx])) / (denom / max(len(ref_p), 1) + 1e-9)
+        confidence = max(0.0, min(1.0, confidence))
+
+        # offset_s > 0 → tgt lags ref (tgt started later)
+        offset_s = -float(lag_samples) / sr
+        return offset_s, confidence
+
     def _audio_sync(self):
         """
-        Detect the alert spike in every loaded .wav and compute
-        offsets so all audio aligns at that event.
+        Synchronise all loaded feeds by cross-correlating their audio tracks.
+
+        Strategy
+        --------
+        1. Load every feed's .wav (and mic.wav if present), downsampled to 8 kHz.
+        2. Use Feed 1 (index 0) as the reference waveform.
+        3. Cross-correlate each other feed against the reference to obtain the
+           time delay: how many seconds later (or earlier) that feed started
+           recording the same ambient sound.
+        4. Derive the *common* time window where every feed has valid content.
+        5. Set each feed's crop_start/crop_end so that playback begins at the
+           start of that common window, then zero out offset_s (the crop carries
+           all alignment information so the secondary-feed formula stays clean).
         """
         self._switch_tab("LOG")
-        self.log("--- Audio sync: detecting alert spikes ---")
+        self.log("--- Audio sync: cross-correlation ---")
         QApplication.processEvents()
 
-        wav_files: dict = {}
+        if not self.feeds:
+            self.log("No feeds loaded."); return
+
+        RESAMPLE_HZ = 8000
+
+        # ── 1. load audio ────────────────────────────────────────────────
+        feed_audio: dict = {}   # label → (FeedState | None, samples)
         for feed in self.feeds:
-            if feed.audio_path:
-                wav_files[feed.label] = ("feed", feed, feed.audio_path)
-            else:
+            if not feed.audio_path:
                 self.log(f"  WARNING: Feed {feed.feed_id+1} ({feed.label}) "
                          "has no .wav — skipping.")
+                continue
+            self.log(f"  Loading {feed.label}…")
+            QApplication.processEvents()
+            result = self._load_audio_mono(feed.audio_path, target_sr=RESAMPLE_HZ)
+            if result is None:
+                continue
+            samples, _ = result
+            dur_s = len(samples) / RESAMPLE_HZ
+            self.log(f"    {dur_s:.1f}s loaded")
+            feed_audio[feed.label] = (feed, samples)
 
+        mic_samples = None
         if self._mic_wav_path:
-            wav_files["Mic.wav"] = ("mic", None, self._mic_wav_path)
+            self.log("  Loading Mic.wav…")
+            QApplication.processEvents()
+            result = self._load_audio_mono(self._mic_wav_path, target_sr=RESAMPLE_HZ)
+            if result:
+                mic_samples, _ = result
+                self.log(f"    {len(mic_samples)/RESAMPLE_HZ:.1f}s loaded")
         else:
             self.log("  WARNING: Mic.wav not loaded.")
 
-        if not wav_files:
-            self.log("No .wav files loaded."); return
+        if not feed_audio:
+            self.log("No audio could be loaded."); return
 
-        alert_times: dict = {}
-        for label, (kind, feed, path) in wav_files.items():
-            self.log(f"  Scanning {label}…")
-            QApplication.processEvents()
-            t = self._find_alert_time(path)
-            if t is None:
-                self.log(f"    No alert detected in {label}.")
-            else:
-                self.log(f"    Alert at {t:.3f}s  ({FeedState.fmt_time(t)})")
-                alert_times[label] = t
-
-        if not alert_times:
-            self.log("Could not detect alert in any file."); return
-
-        # Reference = first feed that has a detected alert
-        ref_label = None
-        for feed in self.feeds:
-            if feed.label in alert_times:
-                ref_label = feed.label; break
+        # ── 2. reference = first feed with audio ─────────────────────────
+        ref_label = self.feeds[0].label if self.feeds[0].label in feed_audio else None
         if ref_label is None:
-            ref_label = next(iter(alert_times))
-        ref_t = alert_times[ref_label]
-        self.log(f"Reference: {ref_label} alert at {ref_t:.3f}s")
+            ref_label = next(iter(feed_audio))
+        ref_feed, ref_samples = feed_audio[ref_label]
+        ref_dur_s = len(ref_samples) / RESAMPLE_HZ
+        self.log(f"  Reference: {ref_label} ({ref_dur_s:.1f}s)")
 
-        result_lines = []
-        for feed in self.feeds:
-            if feed.label not in alert_times:
+        # ── 3. cross-correlate each feed against the reference ────────────
+        # xcorr_offsets[label] = seconds by which that feed LAGS the reference
+        # (positive → feed started later, negative → feed started earlier)
+        xcorr_offsets: dict = {ref_label: 0.0}
+        result_lines = [f"F{ref_feed.feed_id+1}: 0.000s (ref)"]
+
+        for label, (feed, samples) in feed_audio.items():
+            if label == ref_label:
                 continue
-            diff = alert_times[feed.label] - ref_t
-            feed.offset_s = diff
-            feed.audio_offset_s = diff
-            result_lines.append(f"F{feed.feed_id+1}: {diff:+.3f}s")
-            self.log(f"  {feed.label} offset = {diff:+.3f}s")
+            self.log(f"  Correlating {label} vs {ref_label}…")
+            QApplication.processEvents()
+            offset_s, conf = self._xcorr_offset(ref_samples, samples, RESAMPLE_HZ)
+            self.log(f"    offset {offset_s:+.3f}s  (confidence {conf:.3f})")
+            if conf < 0.05:
+                self.log(f"    WARNING: low confidence — feeds may not share audio content.")
+            xcorr_offsets[label] = offset_s
+            result_lines.append(f"F{feed.feed_id+1}: {offset_s:+.3f}s (conf {conf:.2f})")
 
-        if "Mic.wav" in alert_times:
-            mic_diff = alert_times["Mic.wav"] - ref_t
-            self._mic_audio_offset_s = mic_diff
-            result_lines.append(f"Mic: {mic_diff:+.3f}s")
-            self.log(f"  Mic.wav offset = {mic_diff:+.3f}s")
+        if mic_samples is not None:
+            self.log("  Correlating Mic.wav vs reference…")
+            QApplication.processEvents()
+            mic_off, mic_conf = self._xcorr_offset(ref_samples, mic_samples, RESAMPLE_HZ)
+            self.log(f"    Mic offset {mic_off:+.3f}s  (confidence {mic_conf:.3f})")
+            self._mic_audio_offset_s = mic_off
+            result_lines.append(f"Mic: {mic_off:+.3f}s (conf {mic_conf:.2f})")
 
+        # ── 4. common time window (in master / reference clock seconds) ───
+        # Feed N has content for master_pos_s in [offset_N, offset_N + dur_N].
+        # Reference has content for master_pos_s in [0, ref_dur_s].
+        feed_windows = []
+        for label, (feed, samples) in feed_audio.items():
+            off   = xcorr_offsets[label]
+            dur   = len(samples) / RESAMPLE_HZ
+            feed_windows.append((off, off + dur, feed))
+
+        common_start_s = max(w[0] for w in feed_windows)   # latest start
+        common_end_s   = min(w[1] for w in feed_windows)   # earliest end
+        common_start_s = max(0.0, common_start_s)
+
+        if common_end_s <= common_start_s:
+            self.log("ERROR: feeds have no overlapping audio content."); return
+
+        common_dur_s = common_end_s - common_start_s
+        self.log(f"  Common window: {common_start_s:.3f}s → {common_end_s:.3f}s "
+                 f"({common_dur_s:.1f}s)")
+
+        # ── 5. apply crop; zero offset_s (crop carries all alignment) ────
+        #
+        # For each feed, the common window starts at (common_start_s − offset_N)
+        # seconds into that feed's own recording.  We set crop_start/end to those
+        # positions and set offset_s = 0 so the standard playback formula
+        #   target_frame = int(master_pos_s * fps) + crop_start
+        # produces perfectly aligned frames across all feeds.
+        synced_feeds = []
+        for label, (feed, _) in feed_audio.items():
+            off           = xcorr_offsets[label]
+            feed_start_s  = common_start_s - off   # ≥ 0 by construction
+            feed_end_s    = common_end_s   - off
+
+            feed.crop_start_frame = max(0, int(feed_start_s * feed.fps))
+            feed.crop_end_frame   = min(feed.total_frames,
+                                        int(feed_end_s   * feed.fps))
+            feed.is_cropped       = True
+            feed.offset_s         = 0.0
+            feed.audio_offset_s   = off             # kept for audio export math
+            feed.sync_frame       = feed.crop_start_frame
+            synced_feeds.append(feed)
+
+        # Update spinner widgets (all offsets are now 0)
         for feed, spin in zip(self.feeds, self._offset_spins):
             spin.setValue(feed.offset_s)
 
-        # Apply crop to viewport — same logic as _set_sync_point
-        synced_feeds = [f for f in self.feeds if f.label in alert_times]
-        if synced_feeds:
-            # sync_frame = frame at which the alert fires for each feed
-            for feed in synced_feeds:
-                feed.sync_frame = int(alert_times[feed.label] * max(feed.fps, 1))
+        # Reset master clock to beginning of the common window
+        self.master_pos_s = 0.0
+        self.frame_num    = max(1, self.feeds[0].crop_start_frame)
+        self.scrubber.setRange(self.feeds[0].crop_start_frame,
+                               self.feeds[0].crop_end_frame)
+        self.scrubber.setValue(self.feeds[0].crop_start_frame)
+        self.lbl_time.setText(f"00:00:00 / {FeedState.fmt_time(common_dur_s)}")
 
-            min_dur_s = min(
-                (feed.total_frames - feed.sync_frame) / max(feed.fps, 1)
-                for feed in synced_feeds)
+        # Seek every synced feed to its crop start and refresh its canvas
+        for i, feed in enumerate(self.feeds):
+            if not feed.is_cropped:
+                continue
+            feed.current_frame_num = feed.crop_start_frame
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
+            ret, img = feed.cap.read()
+            if ret and i < len(self.feed_canvases):
+                self.feed_canvases[i].display_frame(img)
+                self.feed_canvases[i]._update_feed_bar()
 
-            for feed in synced_feeds:
-                feed.crop_start_frame = feed.sync_frame
-                feed.crop_end_frame   = feed.sync_frame + int(min_dur_s * feed.fps)
-                feed.is_cropped       = True
-
-            # Reset master clock to start of cropped range
-            self.master_pos_s = 0.0
-            self.frame_num    = max(1, self.feeds[0].crop_start_frame)
-            self.scrubber.setRange(self.feeds[0].crop_start_frame,
-                                   self.feeds[0].crop_end_frame)
-            self.scrubber.setValue(self.feeds[0].crop_start_frame)
-            self.lbl_time.setText(f"00:00:00 / {FeedState.fmt_time(min_dur_s)}")
-
-            # Seek each feed to its crop start and refresh the per-feed bar
-            for i, feed in enumerate(self.feeds):
-                if not feed.is_cropped:
-                    continue
-                feed.current_frame_num = feed.crop_start_frame
-                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
-                ret, img = feed.cap.read()
-                if ret and i < len(self.feed_canvases):
-                    self.feed_canvases[i].display_frame(img)
-                    self.feed_canvases[i]._update_feed_bar()
-
-            self._update_crop_preview()
-            self._rebuild_sync_offsets()
-            self._refresh_sync_panel()
-            self.log(f"Audio sync applied. Viewport cropped to {min_dur_s:.1f}s per feed.")
+        self._update_crop_preview()
+        self._rebuild_sync_offsets()
+        self._refresh_sync_panel()
 
         self._audio_result_lbl.setText(
-            "Audio synced via alert spike.  " + "  ".join(result_lines))
-        self.log("Audio sync complete.")
+            "Audio synced via cross-correlation.  " + "  ".join(result_lines))
+        self.log(f"Audio sync complete. Common window: {common_dur_s:.1f}s")
         self._switch_tab("SYNC")
 
     def _export_all_with_audio(self):
