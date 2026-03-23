@@ -677,8 +677,10 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
         _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
 
-        ts  = FeedState.fmt_time(self.feed.current_frame_num / max(self.feed.fps, 1))
+        fn  = self.feed.current_frame_num
+        ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
         tot = FeedState.fmt_time(self.feed.duration_s)
+        _shadow(8, self.height() - 10, f"F{fn}", "#aaaaaa")
         _shadow(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
 
         if self.is_primary:
@@ -720,8 +722,10 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
 
         feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
         _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
-        ts  = FeedState.fmt_time(self.feed.current_frame_num / max(self.feed.fps, 1))
+        fn  = self.feed.current_frame_num
+        ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
         tot = FeedState.fmt_time(self.feed.duration_s)
+        _shadow(8, self.height() - 10, f"F{fn}", "#aaaaaa")
         _shadow(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
         if self.is_primary:
             _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
@@ -1611,7 +1615,7 @@ class RedactPlayerQt(QMainWindow):
             fps = self.fps if self.fps else 30.0
             self.frame_num    = max(0, min(val, self.total_frames))
             self.master_pos_s = self.frame_num / fps
-            self._render_current_frame()
+            # Only update the label while dragging; defer frame decoding to release
             self.lbl_time.setText(
                 f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
 
