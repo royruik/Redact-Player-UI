@@ -29,20 +29,26 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint, QRect
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont
-from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-from PyQt6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
-from OpenGL.GL import (
-    glGenTextures, glBindTexture, glTexImage2D, glTexSubImage2D,
-    glTexParameteri, glGenBuffers, glBindBuffer, glBufferData,
-    glGenVertexArrays, glBindVertexArray, glEnableVertexAttribArray,
-    glVertexAttribPointer, glDrawArrays, glViewport,
-    glClearColor, glClear, glActiveTexture, glUniform1i, glUniform2f,
-    GL_TEXTURE_2D, GL_RGB, GL_BGR, GL_UNSIGNED_BYTE,
-    GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_LINEAR,
-    GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE,
-    GL_ARRAY_BUFFER, GL_DYNAMIC_DRAW, GL_FLOAT, GL_FALSE,
-    GL_TRIANGLE_STRIP, GL_COLOR_BUFFER_BIT, GL_TEXTURE0,
-)
+if sys.platform != "darwin":
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    from PyQt6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
+    from OpenGL.GL import (
+        glGenTextures, glBindTexture, glTexImage2D, glTexSubImage2D,
+        glTexParameteri, glGenBuffers, glBindBuffer, glBufferData,
+        glGenVertexArrays, glBindVertexArray, glEnableVertexAttribArray,
+        glVertexAttribPointer, glDrawArrays, glViewport,
+        glClearColor, glClear, glActiveTexture, glUniform1i, glUniform2f,
+        GL_TEXTURE_2D, GL_RGB, GL_BGR, GL_UNSIGNED_BYTE,
+        GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_LINEAR,
+        GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE,
+        GL_ARRAY_BUFFER, GL_DYNAMIC_DRAW, GL_FLOAT, GL_FALSE,
+        GL_TRIANGLE_STRIP, GL_COLOR_BUFFER_BIT, GL_TEXTURE0,
+    )
+else:
+    # macOS: OpenGL is deprecated and not needed — QLabel fallback is used instead.
+    # Provide placeholders so the module-level class definition succeeds.
+    QOpenGLWidget = QLabel
+    QOpenGLShader = QOpenGLShaderProgram = None
 
 
 
