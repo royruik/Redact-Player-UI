@@ -23,8 +23,8 @@ In the audio files, you will notice a siren sound at the beginning in the first 
 
 Fronty.wav Siren Sound 0:1:40
 Zoomy.wav Siren Sound 0:0:50
-Fronty video starts 12:39:28
-Zoomy video starts 12:40:18
+Fronty video starts 12:39:28 - 13:36:27
+Zoomy video starts 12:40:18 - 13:35:04
 
 
 March 2nd:

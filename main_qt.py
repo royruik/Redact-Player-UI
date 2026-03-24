@@ -410,8 +410,9 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         self._feed_bar.setObjectName("feedBar")
         self._feed_bar.setStyleSheet(
             "#feedBar{background:rgba(8,8,14,0.82);}")
-        fbl = QHBoxLayout(self._feed_bar)
-        fbl.setContentsMargins(5,2,5,2); fbl.setSpacing(3)
+        from PyQt6.QtWidgets import QVBoxLayout as _VBL
+        _outer = _VBL(self._feed_bar)
+        _outer.setContentsMargins(4,2,4,2); _outer.setSpacing(1)
 
         def _fbtn(txt, tip=""):
             b = QPushButton(txt); b.setFixedSize(22,22)
@@ -445,9 +446,9 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             lambda: self.scrubRequested.emit(self.feed.feed_id,
                 min(self._eff_end()-1, self.feed.current_frame_num+1)))
 
-        self._lbl_pos = QLabel("F0  00:00:00")
+        self._lbl_pos = QLabel("00:00:00")
         self._lbl_pos.setStyleSheet(
-            "color:#888;font-size:8pt;font-family:'Courier New';min-width:110px;")
+            "color:#888;font-size:8pt;font-family:'Courier New';")
         self._lbl_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._btn_sync = _fbtn("◎","Mark sync point for this feed")
@@ -466,13 +467,17 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         self._btn_export.clicked.connect(
             lambda: self.exportRequested.emit(self.feed.feed_id))
 
-        fbl.addWidget(self._lbl_pos)
+        _outer.addWidget(self._lbl_pos)
+        _row2 = QWidget()
+        fbl   = QHBoxLayout(_row2)
+        fbl.setContentsMargins(0,0,0,0); fbl.setSpacing(3)
         fbl.addWidget(self._btn_prev)
         fbl.addWidget(self._feed_scrubber, stretch=1)
         fbl.addWidget(self._btn_next)
         fbl.addWidget(self._btn_sync)
         fbl.addWidget(self._btn_export)
-        self._feed_bar.setFixedHeight(28)
+        _outer.addWidget(_row2)
+        self._feed_bar.setFixedHeight(44)
 
 
     # ── public API ────────────────────────────────────────────────────────────
@@ -501,7 +506,8 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     def _update_feed_bar(self):
         fn  = self.feed.current_frame_num
         ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
-        self._lbl_pos.setText(f"F{fn}  {ts}")
+        tot = FeedState.fmt_time(self.feed.duration_s)
+        self._lbl_pos.setText(f"F{fn}  {ts} / {tot}")
         # update scrubber range to reflect current crop
         start = self.feed.crop_start_frame
         end   = self._eff_end()
@@ -683,12 +689,6 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
         _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
 
-        fn  = self.feed.current_frame_num
-        ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
-        tot = FeedState.fmt_time(self.feed.duration_s)
-        _shadow(8, self.height() - 10, f"F{fn}", "#aaaaaa")
-        _shadow(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
-
         if self.is_primary:
             _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
 
@@ -704,7 +704,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._remove_btn.move(self.width()-28, 6)
-        self._feed_bar.setGeometry(0, self.height()-28, self.width(), 28)
+        self._feed_bar.setGeometry(0, self.height()-44, self.width(), 44)
 
     # ── macOS QPainter fallback ───────────────────────────────────────────
     def paintEvent(self, event):
@@ -728,11 +728,6 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
 
         feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
         _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
-        fn  = self.feed.current_frame_num
-        ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
-        tot = FeedState.fmt_time(self.feed.duration_s)
-        _shadow(8, self.height() - 10, f"F{fn}", "#aaaaaa")
-        _shadow(self.width() - 140, self.height() - 10, f"{ts} / {tot}", "#ffffff")
         if self.is_primary:
             _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
         if self._bbox_rect:
@@ -1251,9 +1246,6 @@ class RedactPlayerQt(QMainWindow):
         if hasattr(self, "_audio_rows_layout"):
             self._rebuild_audio_rows()
 
-        # Pre-warm: show first frame immediately
-        QTimer.singleShot(80, lambda: self._show_first_frame(feed))
-
         # On first primary feed load, init metadata so Play is instant
         if feed.feed_id == 0:
             self._init_primary(feed)
@@ -1363,6 +1355,20 @@ class RedactPlayerQt(QMainWindow):
             self.feed_canvases[feed.feed_id].display_frame(frame)
         feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
+    def _refresh_all_canvases(self):
+        """Re-display each feed's current frame after a viewport rebuild."""
+        for i, feed in enumerate(self.feeds):
+            if i >= len(self.feed_canvases):
+                break
+            target_frame = feed.current_frame_num
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            ret, frame = feed.cap.read()
+            if ret:
+                self.feed_canvases[i].display_frame(frame)
+                self.feed_canvases[i]._update_feed_bar()
+            # restore cap position
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+
     def _rebuild_viewport(self):
         while self.viewport_layout.count():
             item = self.viewport_layout.takeAt(0)
@@ -1398,6 +1404,10 @@ class RedactPlayerQt(QMainWindow):
             canvas.exportRequested.connect(self._export_feed)
             self.viewport_layout.addWidget(canvas, r, c)
             self.feed_canvases.append(canvas)
+
+        # Schedule a repaint of all canvases so existing feeds don't go dark
+        # after a rebuild (new GL widgets need one event-loop tick to initialise)
+        QTimer.singleShot(80, self._refresh_all_canvases)
 
     def _rebuild_feed_chips(self):
         while self.feed_chips_layout.count():
@@ -2631,16 +2641,80 @@ class RedactPlayerQt(QMainWindow):
 
         return samples, target_sr
 
-    def _xcorr_offset(self, ref: "np.ndarray", tgt: "np.ndarray",
-                      sr: int, max_offset_s: float = 600.0):
+    def _find_siren_onset(self, samples: "np.ndarray", sr: int) -> "float | None":
         """
-        Find the time by which *tgt* is delayed relative to *ref* using
-        FFT cross-correlation on identical (or near-identical) audio content.
+        Return the onset time (seconds) of the first prominent, sustained audio
+        event (the siren).  Uses the energy-derivative method: find the first
+        large, sustained *rise* in RMS energy rather than an absolute level.
+
+        Returns None if no clear onset is found.
+        """
+        import numpy as np
+        WIN_S   = 0.10   # 100 ms RMS windows
+        MIN_S   = 1.0    # minimum sustained duration to count as siren
+
+        win    = max(1, int(sr * WIN_S))
+        n_wins = len(samples) // win
+        if n_wins < 4:
+            return None
+
+        frames = samples[:n_wins * win].reshape(n_wins, win)
+        rms    = np.sqrt(np.mean(frames ** 2, axis=1))
+        peak   = rms.max()
+        if peak == 0:
+            return None
+
+        # ── Derivative approach: find the first large sustained energy rise ──
+        # Smooth the RMS envelope with a 0.5 s moving average to avoid false
+        # triggers from short transients (coughs, clicks, bumps).
+        smooth_wins = max(1, int(0.5 / WIN_S))
+        kernel      = np.ones(smooth_wins) / smooth_wins
+        rms_smooth  = np.convolve(rms, kernel, mode="valid")
+
+        # Compute forward difference (energy rise per window)
+        diff = np.diff(rms_smooth)
+        if len(diff) == 0:
+            return None
+
+        # Threshold: first point where the derivative exceeds 30 % of the max
+        # derivative — i.e. the first big energy jump, not a gentle fade-in.
+        max_diff  = diff.max()
+        if max_diff <= 0:
+            return None
+        threshold = 0.30 * max_diff
+
+        # Also require absolute level to be at least 20 % of peak afterwards
+        # (so we don't flag a small bump in an otherwise silent file).
+        abs_thresh = 0.20 * peak
+        min_wins_s = max(1, round(MIN_S / WIN_S))
+
+        for i, d in enumerate(diff):
+            if d >= threshold:
+                # Check that energy stays above abs_thresh for min_wins_s
+                start = i + smooth_wins // 2   # map back to original rms index
+                if start + min_wins_s > len(rms):
+                    continue
+                if all(rms[start + j] >= abs_thresh for j in range(min_wins_s)):
+                    return float(start * win) / sr
+
+        return None
+
+    def _xcorr_offset(self, ref: "np.ndarray", tgt: "np.ndarray",
+                      sr: int, max_offset_s: float = 600.0,
+                      phat: bool = False):
+        """
+        Find the time by which *tgt* is delayed relative to *ref*.
+
+        When *phat* is True uses GCC-PHAT (Generalized Cross-Correlation
+        with Phase Transform) which whitens the spectrum so that no single
+        frequency (e.g. a periodic siren) can dominate.  This produces a
+        sharp impulse at the true lag and is the standard algorithm for
+        Time Difference of Arrival (TDOA) estimation.
 
         Returns (offset_s, confidence):
           offset_s > 0  →  tgt started later than ref
           offset_s < 0  →  tgt started earlier than ref
-          confidence    ∈ [0, 1]; values above ~0.15 indicate a reliable match
+          confidence    ∈ [0, 1]; higher → more reliable
         """
         import numpy as np
 
@@ -2659,9 +2733,18 @@ class RedactPlayerQt(QMainWindow):
         n     = len(ref_p) + len(tgt_p)
         n_fft = 1 << (n - 1).bit_length()
 
-        corr = np.fft.irfft(
-            np.fft.rfft(ref_p, n=n_fft) * np.conj(np.fft.rfft(tgt_p, n=n_fft))
-        )
+        R = np.fft.rfft(ref_p, n=n_fft)
+        T = np.fft.rfft(tgt_p, n=n_fft)
+        cross_spec = R * np.conj(T)
+
+        if phat:
+            # GCC-PHAT: normalise by magnitude → only phase information survives.
+            # This prevents any single frequency (like a periodic siren) from
+            # dominating and produces a sharp peak at the true lag.
+            mag = np.abs(cross_spec)
+            cross_spec = cross_spec / (mag + 1e-10)
+
+        corr = np.fft.irfft(cross_spec)
 
         # Build a view centred at lag=0: indices cover −max_lag … +max_lag
         # corr[k]         → lag +k  (tgt delayed by k samples)
@@ -2673,13 +2756,25 @@ class RedactPlayerQt(QMainWindow):
         peak_idx    = int(np.argmax(np.abs(centered)))
         lag_samples = peak_idx - max_lag           # signed lag in samples
 
-        # Normalised confidence (Pearson-style, clamped to [0, 1])
-        denom      = float(np.sqrt(np.sum(ref_p ** 2) * np.sum(tgt_p ** 2)))
-        confidence = float(np.abs(centered[peak_idx])) / (denom / max(len(ref_p), 1) + 1e-9)
-        confidence = max(0.0, min(1.0, confidence))
+        # Confidence: peak-to-mean ratio normalised to [0, 1].
+        # PHAT produces a sharp spike at the true lag so peak >> mean.
+        # Use a log scale so the score is intuitive and independent of
+        # window size:  ratio=1 (flat noise) → 0.0
+        #               ratio=3               → 0.50
+        #               ratio=10              → 0.70
+        #               ratio=100             → 0.85
+        import math as _math
+        abs_centered = np.abs(centered)
+        peak_val   = float(abs_centered[peak_idx])
+        mean_val   = float(abs_centered.mean()) + 1e-12
+        ratio      = peak_val / mean_val
+        confidence = max(0.0, min(1.0, 1.0 - 1.0 / _math.log2(ratio + 1.0)))
 
-        # offset_s > 0 → tgt lags ref (tgt started later)
-        offset_s = -float(lag_samples) / sr
+        # offset_s > 0 → tgt started later than ref (tgt lags ref)
+        # Derivation: corr[k] = Σ_t ref[t]·tgt[t−k].  The peak at k=+d means
+        # tgt's content shifted back by d matches ref → tgt leads ref by d samples
+        # → tgt started d/sr seconds LATER → positive offset.  No negation needed.
+        offset_s = float(lag_samples) / sr
         return offset_s, confidence
 
     def _audio_sync(self):
@@ -2746,39 +2841,64 @@ class RedactPlayerQt(QMainWindow):
         ref_dur_s = len(ref_samples) / RESAMPLE_HZ
         self.log(f"  Reference: {ref_label} ({ref_dur_s:.1f}s)")
 
-        # ── 3. cross-correlate each feed against the reference ────────────
-        # xcorr_offsets[label] = seconds by which that feed LAGS the reference
-        # (positive → feed started later, negative → feed started earlier)
+        # ── 3. GCC-PHAT cross-correlation to find per-feed time offsets ───
+        #
+        # GCC-PHAT (Generalized Cross-Correlation with Phase Transform) is
+        # the standard TDOA algorithm.  It whitens the spectrum so that no
+        # single frequency (like a periodic siren) can dominate, producing a
+        # sharp impulse at the true lag.
+        #
+        # We cross-correlate the first 5 minutes of each audio file against
+        # the reference.  This focuses on the siren region while including
+        # enough audio for reliable correlation.
+
+        SYNC_WINDOW = 5 * 60 * RESAMPLE_HZ   # 5-minute window for correlation
+
+        # Log siren onset times for diagnostic purposes (not used for offsets)
+        self.log("  Siren onset detection (diagnostic):")
+        for label, (feed, samples) in feed_audio.items():
+            t = self._find_siren_onset(samples, RESAMPLE_HZ)
+            self.log(f"    {label}: {f'{t:.3f}s' if t is not None else 'not found'}")
+        if mic_samples is not None:
+            t = self._find_siren_onset(mic_samples, RESAMPLE_HZ)
+            self.log(f"    Mic: {f'{t:.3f}s' if t is not None else 'not found'}")
+
         xcorr_offsets: dict = {ref_label: 0.0}
         result_lines = [f"F{ref_feed.feed_id+1}: 0.000s (ref)"]
 
         for label, (feed, samples) in feed_audio.items():
             if label == ref_label:
                 continue
-            self.log(f"  Correlating {label} vs {ref_label}…")
+            self.log(f"  GCC-PHAT: {label} vs {ref_label}…")
             QApplication.processEvents()
-            offset_s, conf = self._xcorr_offset(ref_samples, samples, RESAMPLE_HZ)
+            offset_s, conf = self._xcorr_offset(
+                ref_samples[:SYNC_WINDOW], samples[:SYNC_WINDOW],
+                RESAMPLE_HZ, phat=True)
             self.log(f"    offset {offset_s:+.3f}s  (confidence {conf:.3f})")
             if conf < 0.05:
-                self.log(f"    WARNING: low confidence — feeds may not share audio content.")
+                self.log("    WARNING: low confidence — result may be unreliable.")
             xcorr_offsets[label] = offset_s
-            result_lines.append(f"F{feed.feed_id+1}: {offset_s:+.3f}s (conf {conf:.2f})")
+            result_lines.append(
+                f"F{feed.feed_id+1}: {offset_s:+.3f}s (conf {conf:.2f})")
 
         if mic_samples is not None:
-            self.log("  Correlating Mic.wav vs reference…")
+            self.log("  GCC-PHAT: Mic.wav vs reference…")
             QApplication.processEvents()
-            mic_off, mic_conf = self._xcorr_offset(ref_samples, mic_samples, RESAMPLE_HZ)
+            mic_off, mic_conf = self._xcorr_offset(
+                ref_samples[:SYNC_WINDOW], mic_samples[:SYNC_WINDOW],
+                RESAMPLE_HZ, phat=True)
             self.log(f"    Mic offset {mic_off:+.3f}s  (confidence {mic_conf:.3f})")
             self._mic_audio_offset_s = mic_off
-            result_lines.append(f"Mic: {mic_off:+.3f}s (conf {mic_conf:.2f})")
+            result_lines.append(
+                f"Mic: {mic_off:+.3f}s (conf {mic_conf:.2f})")
 
         # ── 4. common time window (in master / reference clock seconds) ───
         # Feed N has content for master_pos_s in [offset_N, offset_N + dur_N].
-        # Reference has content for master_pos_s in [0, ref_dur_s].
+        # Use the video's actual duration (not the possibly-capped audio length).
         feed_windows = []
         for label, (feed, samples) in feed_audio.items():
             off   = xcorr_offsets[label]
-            dur   = len(samples) / RESAMPLE_HZ
+            dur   = feed.duration_s          # video duration, not capped audio length
             feed_windows.append((off, off + dur, feed))
 
         common_start_s = max(w[0] for w in feed_windows)   # latest start
@@ -2879,10 +2999,13 @@ class RedactPlayerQt(QMainWindow):
 
         audio_path   = getattr(feed, "audio_path", None)
         has_audio    = bool(audio_path and os.path.exists(audio_path))
-        audio_offset = getattr(feed, "audio_offset_s", 0.0)
 
         if has_audio:
-            wav_start = max(0.0, crop_start_s + audio_offset)
+            # The feed's WAV is in sync with its own video file, so the correct
+            # start position in the WAV is the same as crop_start_s in the video.
+            # (audio_offset_s encodes the inter-feed lag, which is already baked
+            # into crop_start_frame — adding it here would cancel the crop offset.)
+            wav_start = max(0.0, crop_start_s)
             cmd += ["-ss", f"{wav_start:.6f}", "-i", audio_path]
 
         if crop_dur_s is not None:
@@ -2917,7 +3040,12 @@ class RedactPlayerQt(QMainWindow):
                 dur_s = ((self.feeds[0].crop_end_frame - self.feeds[0].crop_start_frame)
                          / max(self.feeds[0].fps, 1))
 
-        wav_start = max(0.0, ref_start + mic_offset)
+        # mic_offset > 0 → Mic started later than reference.
+        # Mic file position at master_pos = master_pos − mic_offset, so at the
+        # start of the common window we seek to ref_start − mic_offset.
+        # If mic_offset > ref_start (Mic starts after the common window begins),
+        # this goes negative and is clamped to 0 (start from beginning of Mic).
+        wav_start = max(0.0, ref_start - mic_offset)
         try:
             cmd = self._ffmpeg_cmd("-y", "-ss", f"{wav_start:.6f}",
                                    "-i", self._mic_wav_path)
