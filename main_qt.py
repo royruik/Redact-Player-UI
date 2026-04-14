@@ -356,6 +356,7 @@ class FeedDecodeThread(_threading.Thread):
     """One thread per feed — owns its cap exclusively, no shared-pool contention.
     UI thread calls request(frame) then collects via get_result() next tick.
     """
+    def __init__(self, feed):
         super().__init__(daemon=True, name=f"decode-feed{feed.feed_id}")
         self._feed   = feed
         self._req    = _queue.Queue(maxsize=1)   # latest frame request
@@ -386,8 +387,22 @@ class FeedDecodeThread(_threading.Thread):
                 continue
             if fn < 0 or self._stop.is_set():
                 break
-            if abs(int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - fn) > 1:
+            
+            # --- NEW SEEKING LOGIC ---
+            cur_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+            
+            if cur_pos == fn:
+                # Already at the correct frame, do nothing before read
+                pass
+            elif 0 < (fn - cur_pos) <= 30:
+                # Small forward jump: use grab() to fast-forward without decoding pixels
+                for _ in range(fn - cur_pos):
+                    cap.grab()
+            else:
+                # Backward jump or large scrub: full pipeline seek required
                 cap.set(cv2.CAP_PROP_POS_FRAMES, fn)
+            # -------------------------
+
             ret, frame = cap.read()
             if ret and frame is not None and fn != last:
                 last = fn
@@ -1856,7 +1871,12 @@ class RedactPlayerQt(QMainWindow):
         """Decode one frame from a feed's cap (runs in thread pool)."""
         if not always_seek:
             cur = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
-            if abs(cur - target_frame) > 1:
+            if cur == target_frame:
+                pass
+            elif 0 < (target_frame - cur) <= 30:
+                for _ in range(target_frame - cur):
+                    feed.cap.grab()
+            else:
                 feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
         else:
             feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
