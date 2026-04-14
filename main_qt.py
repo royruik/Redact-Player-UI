@@ -142,6 +142,7 @@ class FeedState:
             cap = cv2.VideoCapture(file_path)
         if not cap.isOpened():
             raise IOError(f"Cannot open video: {file_path}")
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.cap          = cap
         self.fps          = cap.get(cv2.CAP_PROP_FPS) or 30.0
         self.total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -348,40 +349,53 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 # ---------------------------------------------------------------------------
 
 # GLSL shaders ---------------------------------------------------------------
+import threading as _threading
+import queue as _queue
 
-# ---------------------------------------------------------------------------
-# ClickSlider — seek-anywhere slider.
-# Mouse press/move → sliderMoved only (label update, no decode).
-# Mouse release    → sliderReleased (one decode at final position).
-# ---------------------------------------------------------------------------
-class ClickSlider(QSlider):
-    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
-        super().__init__(orientation, parent)
-        self._pressing = False
+class FeedDecodeThread(_threading.Thread):
+    """One thread per feed — owns its cap exclusively, no shared-pool contention.
+    UI thread calls request(frame) then collects via get_result() next tick.
+    """
+        super().__init__(daemon=True, name=f"decode-feed{feed.feed_id}")
+        self._feed   = feed
+        self._req    = _queue.Queue(maxsize=1)   # latest frame request
+        self._result = _queue.Queue(maxsize=1)   # latest decoded result
+        self._stop   = _threading.Event()
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressing = True
-            val = self._px_to_val(event.position().x())
-            self.blockSignals(True); self.setValue(val); self.blockSignals(False)
-            self.sliderMoved.emit(val)   # label only
+    def request(self, frame_num: int):
+        """Drop any pending request and queue the new one."""
+        try: self._req.get_nowait()
+        except _queue.Empty: pass
+        try: self._req.put_nowait(frame_num)
+        except _queue.Full: pass
 
-    def mouseMoveEvent(self, event):
-        if self._pressing:
-            val = self._px_to_val(event.position().x())
-            self.blockSignals(True); self.setValue(val); self.blockSignals(False)
-            self.sliderMoved.emit(val)   # label only
+    def get_result(self):
+        """Return (frame_num, bgr) if a result is ready, else None."""
+        try: return self._result.get_nowait()
+        except _queue.Empty: return None
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._pressing:
-            self._pressing = False
-            self.sliderReleased.emit()   # actual seek
+    def stop(self): self._stop.set(); self._req.put_nowait(-1)
 
-    def _px_to_val(self, x: float) -> int:
-        hw = 7
-        w  = max(1, self.width() - hw * 2)
-        r  = max(0.0, min(1.0, (x - hw) / w))
-        return int(self.minimum() + r * (self.maximum() - self.minimum()))
+    def run(self):
+        cap = self._feed.cap
+        last = -1
+        while not self._stop.is_set():
+            try:
+                fn = self._req.get(timeout=0.5)
+            except _queue.Empty:
+                continue
+            if fn < 0 or self._stop.is_set():
+                break
+            if abs(int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - fn) > 1:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, fn)
+            ret, frame = cap.read()
+            if ret and frame is not None and fn != last:
+                last = fn
+                try: self._result.get_nowait()  # drop stale result
+                except _queue.Empty: pass
+                try: self._result.put_nowait((fn, frame))
+                except _queue.Full: pass
+
 
 _VERT_SRC = """
 #version 330 core
@@ -413,7 +427,28 @@ void main() {
 _USE_GL = (sys.platform != "darwin")
 
 
-# _JumpSlider replaced by ClickSlider above
+class ClickSlider(QSlider):
+    """Seek-anywhere: drag updates label only, release does one seek."""
+    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self._pressing = False
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressing = True
+            val = self._px(event.position().x())
+            self.blockSignals(True); self.setValue(val); self.blockSignals(False)
+            self.sliderMoved.emit(val)
+    def mouseMoveEvent(self, event):
+        if self._pressing:
+            val = self._px(event.position().x())
+            self.blockSignals(True); self.setValue(val); self.blockSignals(False)
+            self.sliderMoved.emit(val)
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressing:
+            self._pressing = False; self.sliderReleased.emit()
+    def _px(self, x):
+        hw = 7; w = max(1, self.width()-hw*2)
+        return int(self.minimum()+(max(0.,min(1.,(x-hw)/w))*(self.maximum()-self.minimum())))
 
 
 class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
@@ -468,6 +503,28 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         self._remove_btn.clicked.connect(
             lambda: self.removeRequested.emit(self.feed.feed_id))
 
+        # Title label — Qt widget on top of GL, always sharp
+        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff", "#47ff8c"]
+        col = feed_colors[feed.feed_id % 5]
+        self._title_lbl = QLabel(feed.label, self)
+        self._title_lbl.setStyleSheet(
+            f"color:{col};background:rgba(0,0,0,0.55);"
+            "font-family:'Courier New';font-size:11px;font-weight:bold;"
+            "padding:2px 6px;border-radius:3px;")
+        self._title_lbl.adjustSize()
+        self._title_lbl.move(8, 6)
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        # PRIMARY badge — only shown on feed 0
+        self._primary_lbl = QLabel("PRIMARY", self)
+        self._primary_lbl.setStyleSheet(
+            "color:#e8ff47;background:rgba(0,0,0,0.55);"
+            "font-family:'Courier New';font-size:10px;font-weight:bold;"
+            "padding:2px 6px;border-radius:3px;")
+        self._primary_lbl.adjustSize()
+        self._primary_lbl.setVisible(is_primary)
+        self._primary_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
         # ── per-feed playback bar (always visible at bottom) ─────────────
         # Structure: [◀] [scrubber] [▶] [◎sync] [↑export]
         self._feed_bar = QWidget(self)
@@ -502,8 +559,6 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             "margin:-4px 0;border-radius:7px;}"
             "QSlider::handle:horizontal:hover{background:#ffffff;}"
         )
-        # drag  → label update only, no decode
-        # release → one seek via throttled _on_feed_scrub
         self._feed_scrubber.sliderMoved.connect(self._on_scrub_drag)
         self._feed_scrubber.sliderReleased.connect(self._on_scrub_release)
 
@@ -512,9 +567,9 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             lambda: self.scrubRequested.emit(self.feed.feed_id,
                 min(self._eff_end()-1, self.feed.current_frame_num+1)))
 
-        self._lbl_pos = QLabel("#0  00:00:00")
+        self._lbl_pos = QLabel("00:00:00")
         self._lbl_pos.setStyleSheet(
-            "color:#aaa;font-size:8pt;font-family:'Courier New';min-width:110px;")
+            "color:#888;font-size:8pt;font-family:'Courier New';")
         self._lbl_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._btn_sync = _fbtn("◎","Mark sync point for this feed")
@@ -614,16 +669,10 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         except Exception:
             traceback.print_exc()
 
-    def _on_scrub_drag(self, val: int):
-        """Drag: update label only — no cap.set/cap.read."""
-        ts = FeedState.fmt_time(val / max(self.feed.fps, 1))
-        self._lbl_pos.setText(f"#{val}  {ts}")
-
+    def _on_scrub_drag(self, val):
+        self._lbl_pos.setText(f"#{val}  {FeedState.fmt_time(val/max(self.feed.fps,1))}")
     def _on_scrub_release(self):
-        """Release: emit one seek signal at the final slider position."""
-        val = self._feed_scrubber.value()
-        self.scrubRequested.emit(self.feed.feed_id, val)
-
+        self.scrubRequested.emit(self.feed.feed_id, self._feed_scrubber.value())
     def _eff_end(self):
         """Effective last frame (respects crop)."""
         if self.feed.crop_end_frame > 0:
@@ -634,7 +683,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         fn  = self.feed.current_frame_num
         ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
         tot = FeedState.fmt_time(self.feed.duration_s)
-        self._lbl_pos.setText(f"#{fn}  {ts}")
+        self._lbl_pos.setText(f"F{fn}  {ts} / {tot}")
         # update scrubber range only when crop boundaries change
         start = self.feed.crop_start_frame
         end   = self._eff_end()
@@ -869,12 +918,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             painter.setPen(QColor(color))
             painter.drawText(px, py, text)
 
-        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff", "#47ff8c"]
-        _shadow(10, 22, self.feed.label, feed_colors[self.feed.feed_id % 5])
-
-        if self.is_primary:
-            _shadow(self.width() - 90, 22, "PRIMARY", "#e8ff47")
-
+        # Title drawn as QLabel widget (no GL involvement) — see _title_lbl
         if self._bbox_rect:
             painter.setPen(QPen(QColor(232, 255, 71), 2))
             painter.setBrush(QColor(232, 255, 71, 15))
@@ -888,6 +932,9 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         super().resizeEvent(event)
         self._remove_btn.move(self.width()-28, 6)
         self._feed_bar.setGeometry(0, self.height()-44, self.width(), 44)
+        self._primary_lbl.move(self.width() - self._primary_lbl.width() - 8, 6)
+        self._title_lbl.raise_()
+        self._primary_lbl.raise_()
 
     # ── macOS QPainter fallback ───────────────────────────────────────────
     def paintEvent(self, event):
@@ -914,10 +961,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             painter.setPen(QColor(color))
             painter.drawText(px, py, text)
 
-        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff", "#47ff8c"]
-        _shadow(10, 22, self.feed.label, feed_colors[self.feed.feed_id % 5])
-        if self.is_primary:
-            _shadow(self.width() - 90, 22, "PRIMARY", "#e8ff47")
+        # Title drawn as QLabel widget — see _title_lbl
         if self._bbox_rect:
             painter.setPen(QPen(QColor(232, 255, 71), 2))
             painter.setBrush(QColor(232, 255, 71, 15))
@@ -928,7 +972,9 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     def leaveEvent(self, event): self._remove_btn.hide()
     def showEvent(self, event):
         super().showEvent(event)
-        self._feed_bar.raise_()  # always on top
+        self._feed_bar.raise_()
+        self._title_lbl.raise_()
+        self._primary_lbl.raise_()
 
     def mousePressEvent(self, event):
         if self.is_primary and event.button() == Qt.MouseButton.LeftButton:
@@ -1025,6 +1071,7 @@ class RedactPlayerQt(QMainWindow):
         # Thread pool for parallel secondary feed decoding
         from concurrent.futures import ThreadPoolExecutor
         self._decode_pool = ThreadPoolExecutor(max_workers=4)
+        self._feed_threads: dict = {}   # feed_id → FeedDecodeThread
 
         self._temp_files: list[str] = []  # temp dirs for Unicode path copies
         self._mic_wav_path: str | None = None
@@ -1468,6 +1515,9 @@ class RedactPlayerQt(QMainWindow):
             return
 
         self.feeds.append(feed)
+        t = FeedDecodeThread(feed)
+        t.start()
+        self._feed_threads[feed.feed_id] = t
         role = "primary" if feed.feed_id == 0 else "viewer"
         self.log(f"Feed {feed.feed_id+1} [{role}]: {feed.label}  "
                  f"{feed.frame_w}×{feed.frame_h} @ {feed.fps:.2f}fps  "
@@ -1580,6 +1630,8 @@ class RedactPlayerQt(QMainWindow):
             self.scrubber.setValue(0)
             self.lbl_time.setText("00:00:00 / 00:00:00")
 
+        t = self._feed_threads.pop(feed_id, None)
+        if t: t.stop()
         target.release()
         self.feeds.remove(target)
         for i, f in enumerate(self.feeds):
@@ -1868,43 +1920,35 @@ class RedactPlayerQt(QMainWindow):
         self.frame_num             = new_frame_num
         self._last_rendered_frame  = new_frame_num
 
-        # ── render primary feed ────────────────────────────────────────
+        # ── All feeds via dedicated per-feed threads — zero UI blocking ─
         if self.feeds:
-            feed0    = self.feeds[0]
-            cap      = self.video if (self.video and self.video.isOpened()) else feed0.cap
-            expected = self.frame_num - 1
-            current  = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-            # seek only when cap has drifted (e.g. after a scrub or jump)
-            if abs(current - expected) > 1:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, expected)
-            ret, frame = cap.read()
-            if ret and frame is not None and self.feed_canvases:
-                self.feed_canvases[0].display_frame(frame)
-                feed0.current_frame_num = self.frame_num
+            # 1. Collect any frames decoded by threads last tick
+            for i, feed in enumerate(self.feeds):
+                t = self._feed_threads.get(feed.feed_id)
+                if not t: continue
+                result = t.get_result()
+                if result is not None:
+                    fn, frame = result
+                    if i < len(self.feed_canvases):
+                        self.feed_canvases[i].display_frame(frame)
+                        feed.current_frame_num = fn
 
-            # ── secondary feeds (parallel decode) ─────────────────────
-            tasks = []
-            for i, feed in enumerate(self.feeds[1:], 1):
-                local_s      = self.master_pos_s - feed.offset_s
-                s_start      = feed.crop_start_frame if feed.is_cropped else 0
-                target_frame = max(0, min(int(local_s * feed.fps) + s_start,
-                                          feed.total_frames - 1))
-                # Skip decode when this feed's target frame hasn't changed
-                if target_frame == getattr(feed, '_last_tick_frame', -1):
-                    continue
-                tasks.append((i, feed, target_frame,
-                              self._decode_pool.submit(
-                                  self._decode_feed_frame, feed, target_frame, False)))
-
-            for i, feed, target_frame, future in tasks:
-                try:
-                    ret2, frame2 = future.result(timeout=0.1)
-                except Exception:
-                    continue
-                if ret2 and frame2 is not None and i < len(self.feed_canvases):
-                    self.feed_canvases[i].display_frame(frame2)
-                    feed.current_frame_num = target_frame
-                    feed._last_tick_frame  = target_frame
+            # 2. Request next frames from all threads
+            for i, feed in enumerate(self.feeds):
+                t = self._feed_threads.get(feed.feed_id)
+                if not t: continue
+                if i == 0:
+                    target = max(
+                        feed.crop_start_frame if feed.is_cropped else 0,
+                        min(self.frame_num - 1, feed.total_frames - 1))
+                else:
+                    local_s = self.master_pos_s - feed.offset_s
+                    s_start = feed.crop_start_frame if feed.is_cropped else 0
+                    target  = max(0, min(int(local_s * feed.fps) + s_start,
+                                         feed.total_frames - 1))
+                if target != getattr(feed, '_last_req_frame', -1):
+                    t.request(target)
+                    feed._last_req_frame = target
 
         # ── scrubber + time label ──────────────────────────────────────
         if not self._scrubbing and self.total_frames:
@@ -3608,6 +3652,8 @@ class RedactPlayerQt(QMainWindow):
 
     def closeEvent(self, event):
         self.is_playing = False
+        for t in self._feed_threads.values(): t.stop()
+        self._feed_threads.clear()
         for feed in self.feeds:
             feed.release()
         for vc in self.video_chunks:
