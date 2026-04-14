@@ -348,6 +348,41 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 # ---------------------------------------------------------------------------
 
 # GLSL shaders ---------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# ClickSlider — seek-anywhere slider.
+# Mouse press/move → sliderMoved only (label update, no decode).
+# Mouse release    → sliderReleased (one decode at final position).
+# ---------------------------------------------------------------------------
+class ClickSlider(QSlider):
+    def __init__(self, orientation=Qt.Orientation.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self._pressing = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressing = True
+            val = self._px_to_val(event.position().x())
+            self.blockSignals(True); self.setValue(val); self.blockSignals(False)
+            self.sliderMoved.emit(val)   # label only
+
+    def mouseMoveEvent(self, event):
+        if self._pressing:
+            val = self._px_to_val(event.position().x())
+            self.blockSignals(True); self.setValue(val); self.blockSignals(False)
+            self.sliderMoved.emit(val)   # label only
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressing:
+            self._pressing = False
+            self.sliderReleased.emit()   # actual seek
+
+    def _px_to_val(self, x: float) -> int:
+        hw = 7
+        w  = max(1, self.width() - hw * 2)
+        r  = max(0.0, min(1.0, (x - hw) / w))
+        return int(self.minimum() + r * (self.maximum() - self.minimum()))
+
 _VERT_SRC = """
 #version 330 core
 layout(location = 0) in vec2 a_pos;
@@ -378,32 +413,7 @@ void main() {
 _USE_GL = (sys.platform != "darwin")
 
 
-class _JumpSlider(QSlider):
-    """QSlider that jumps directly to clicked position and supports smooth drag."""
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            val = QStyle.sliderValueFromPosition(
-                self.minimum(), self.maximum(),
-                int(event.position().x()), self.width())
-            self.setValue(val)
-            self.setSliderDown(True)
-        else:
-            super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self.isSliderDown():
-            val = QStyle.sliderValueFromPosition(
-                self.minimum(), self.maximum(),
-                max(0, min(int(event.position().x()), self.width())),
-                self.width())
-            self.setValue(val)
-        else:
-            super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        self.setSliderDown(False)
-        super().mouseReleaseEvent(event)
+# _JumpSlider replaced by ClickSlider above
 
 
 class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
@@ -482,27 +492,29 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             lambda: self.scrubRequested.emit(self.feed.feed_id,
                 max(self.feed.crop_start_frame, self.feed.current_frame_num-1)))
 
-        self._feed_scrubber = _JumpSlider(Qt.Orientation.Horizontal)
+        self._feed_scrubber = ClickSlider(Qt.Orientation.Horizontal)
         self._feed_scrubber.setRange(0, max(1, feed.total_frames-1))
         self._feed_scrubber.setValue(0)
         self._feed_scrubber.setStyleSheet(
-            "QSlider::groove:horizontal{background:#252530;height:3px;border-radius:2px;}"
-            "QSlider::sub-page:horizontal{background:#47d4ff;height:3px;border-radius:2px;}"
-            "QSlider::handle:horizontal{background:#47d4ff;width:9px;height:9px;"
-            "margin:-3px 0;border-radius:5px;}"
-            # sync marker coloured region injected via update_bar()
+            "QSlider::groove:horizontal{background:#2a2a38;height:6px;border-radius:3px;}"
+            "QSlider::sub-page:horizontal{background:#47d4ff;height:6px;border-radius:3px;}"
+            "QSlider::handle:horizontal{background:#d8d8e8;width:14px;height:14px;"
+            "margin:-4px 0;border-radius:7px;}"
+            "QSlider::handle:horizontal:hover{background:#ffffff;}"
         )
-        self._feed_scrubber.valueChanged.connect(
-            lambda v: self.scrubRequested.emit(self.feed.feed_id, v))
+        # drag  → label update only, no decode
+        # release → one seek via throttled _on_feed_scrub
+        self._feed_scrubber.sliderMoved.connect(self._on_scrub_drag)
+        self._feed_scrubber.sliderReleased.connect(self._on_scrub_release)
 
         self._btn_next = _fbtn("▶","Next frame")
         self._btn_next.clicked.connect(
             lambda: self.scrubRequested.emit(self.feed.feed_id,
                 min(self._eff_end()-1, self.feed.current_frame_num+1)))
 
-        self._lbl_pos = QLabel("00:00:00")
+        self._lbl_pos = QLabel("#0  00:00:00")
         self._lbl_pos.setStyleSheet(
-            "color:#888;font-size:8pt;font-family:'Courier New';")
+            "color:#aaa;font-size:8pt;font-family:'Courier New';min-width:110px;")
         self._lbl_pos.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._btn_sync = _fbtn("◎","Mark sync point for this feed")
@@ -602,6 +614,16 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         except Exception:
             traceback.print_exc()
 
+    def _on_scrub_drag(self, val: int):
+        """Drag: update label only — no cap.set/cap.read."""
+        ts = FeedState.fmt_time(val / max(self.feed.fps, 1))
+        self._lbl_pos.setText(f"#{val}  {ts}")
+
+    def _on_scrub_release(self):
+        """Release: emit one seek signal at the final slider position."""
+        val = self._feed_scrubber.value()
+        self.scrubRequested.emit(self.feed.feed_id, val)
+
     def _eff_end(self):
         """Effective last frame (respects crop)."""
         if self.feed.crop_end_frame > 0:
@@ -612,7 +634,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         fn  = self.feed.current_frame_num
         ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
         tot = FeedState.fmt_time(self.feed.duration_s)
-        self._lbl_pos.setText(f"F{fn}  {ts} / {tot}")
+        self._lbl_pos.setText(f"#{fn}  {ts}")
         # update scrubber range only when crop boundaries change
         start = self.feed.crop_start_frame
         end   = self._eff_end()
