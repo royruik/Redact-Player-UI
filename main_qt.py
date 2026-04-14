@@ -14,7 +14,13 @@ import sys
 import math
 import shutil
 import subprocess
+import tempfile
 import time
+import faulthandler
+
+# Enable native C-level crash handler — prints a native stack trace
+# when OpenCV / OpenGL / Qt segfault, so we can see the crashing library.
+faulthandler.enable()
 
 import ctypes
 import cv2
@@ -25,9 +31,14 @@ from PyQt6.QtWidgets import (
     QComboBox, QLineEdit, QTextEdit, QSpinBox, QSlider,
     QHBoxLayout, QVBoxLayout, QGridLayout, QFrame, QSizePolicy,
     QFileDialog, QSplitter, QMessageBox, QDialog,
-    QDoubleSpinBox, QStackedWidget,
+    QDoubleSpinBox, QStackedWidget, QStyle,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint, QRect
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint, QRect, QUrl
+try:
+    from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+    _HAS_QT_MULTIMEDIA = True
+except Exception:
+    _HAS_QT_MULTIMEDIA = False
 from PyQt6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QFont
 if sys.platform != "darwin":
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
@@ -36,13 +47,14 @@ if sys.platform != "darwin":
         glGenTextures, glBindTexture, glTexImage2D, glTexSubImage2D,
         glTexParameteri, glGenBuffers, glBindBuffer, glBufferData,
         glGenVertexArrays, glBindVertexArray, glEnableVertexAttribArray,
-        glVertexAttribPointer, glDrawArrays, glViewport,
+        glVertexAttribPointer, glDrawArrays, glViewport, glPixelStorei,
         glClearColor, glClear, glActiveTexture, glUniform1i, glUniform2f,
         GL_TEXTURE_2D, GL_RGB, GL_BGR, GL_UNSIGNED_BYTE,
         GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER, GL_LINEAR,
         GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE,
         GL_ARRAY_BUFFER, GL_DYNAMIC_DRAW, GL_FLOAT, GL_FALSE,
         GL_TRIANGLE_STRIP, GL_COLOR_BUFFER_BIT, GL_TEXTURE0,
+        GL_UNPACK_ALIGNMENT,
     )
 else:
     # macOS: OpenGL is deprecated and not needed — QLabel fallback is used instead.
@@ -50,7 +62,19 @@ else:
     QOpenGLWidget = QLabel
     QOpenGLShader = QOpenGLShaderProgram = None
 
+import traceback
 
+# ---------------------------------------------------------------------------
+# Global exception hook — PyQt6 silently swallows unhandled Python exceptions
+# in slots/callbacks, which makes the app appear to "crash" with no message.
+# This hook prints the full traceback to stderr so we can diagnose issues.
+# ---------------------------------------------------------------------------
+def _global_excepthook(exc_type, exc_value, exc_tb):
+    msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    print(f"\n{'='*60}\nUNHANDLED EXCEPTION (caught by excepthook):\n{msg}{'='*60}\n",
+          file=sys.stderr, flush=True)
+
+sys.excepthook = _global_excepthook
 
 # ---------------------------------------------------------------------------
 # ffmpeg auto-download (Windows only) — runs once at startup
@@ -132,6 +156,7 @@ class FeedState:
         self.audio_path  = None
         self.audio_data  = None
         self.sample_rate = None
+        self._audio_auto_extracted = False
 
         self.is_chunked           = False
         self.video_chunks: list   = []
@@ -353,6 +378,34 @@ void main() {
 _USE_GL = (sys.platform != "darwin")
 
 
+class _JumpSlider(QSlider):
+    """QSlider that jumps directly to clicked position and supports smooth drag."""
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            val = QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(),
+                int(event.position().x()), self.width())
+            self.setValue(val)
+            self.setSliderDown(True)
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.isSliderDown():
+            val = QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(),
+                max(0, min(int(event.position().x()), self.width())),
+                self.width())
+            self.setValue(val)
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self.setSliderDown(False)
+        super().mouseReleaseEvent(event)
+
+
 class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     """
     Video frame display widget.
@@ -364,6 +417,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     scrubRequested     = pyqtSignal(int, int)   # feed_id, frame
     syncMarkRequested  = pyqtSignal(int)        # feed_id
     exportRequested    = pyqtSignal(int)
+    audioLoadRequested = pyqtSignal(int)        # feed_id
 
     def __init__(self, feed: FeedState, is_primary: bool = False, parent=None):
         super().__init__(parent)
@@ -428,7 +482,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             lambda: self.scrubRequested.emit(self.feed.feed_id,
                 max(self.feed.crop_start_frame, self.feed.current_frame_num-1)))
 
-        self._feed_scrubber = QSlider(Qt.Orientation.Horizontal)
+        self._feed_scrubber = _JumpSlider(Qt.Orientation.Horizontal)
         self._feed_scrubber.setRange(0, max(1, feed.total_frames-1))
         self._feed_scrubber.setValue(0)
         self._feed_scrubber.setStyleSheet(
@@ -438,7 +492,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             "margin:-3px 0;border-radius:5px;}"
             # sync marker coloured region injected via update_bar()
         )
-        self._feed_scrubber.sliderMoved.connect(
+        self._feed_scrubber.valueChanged.connect(
             lambda v: self.scrubRequested.emit(self.feed.feed_id, v))
 
         self._btn_next = _fbtn("▶","Next frame")
@@ -467,6 +521,16 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         self._btn_export.clicked.connect(
             lambda: self.exportRequested.emit(self.feed.feed_id))
 
+        self._btn_audio = _fbtn("♪","No audio — click to load .wav")
+        self._btn_audio.setStyleSheet(
+            "QPushButton{background:#1a1a24;color:#555;border:none;"
+            "border-radius:3px;font-size:11px;}"
+            "QPushButton:hover{background:#2e2e42;color:#aaa;}")
+        self._btn_audio.clicked.connect(
+            lambda: self.audioLoadRequested.emit(self.feed.feed_id))
+        # Reflect any audio already set (e.g. auto-extracted before canvas built)
+        self._update_audio_indicator()
+
         _outer.addWidget(self._lbl_pos)
         _row2 = QWidget()
         fbl   = QHBoxLayout(_row2)
@@ -474,6 +538,7 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         fbl.addWidget(self._btn_prev)
         fbl.addWidget(self._feed_scrubber, stretch=1)
         fbl.addWidget(self._btn_next)
+        fbl.addWidget(self._btn_audio)
         fbl.addWidget(self._btn_sync)
         fbl.addWidget(self._btn_export)
         _outer.addWidget(_row2)
@@ -483,19 +548,59 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
     # ── public API ────────────────────────────────────────────────────────────
 
     def display_frame(self, frame_bgr: np.ndarray):
-        if not _USE_GL:
-            # macOS: convert BGR → QPixmap and store for paintEvent
+        try:
+            if frame_bgr is None or frame_bgr.size == 0:
+                return
+            # Normalize to uint8 BGR — some 4K codecs (H.264 High 10, HEVC)
+            # return 10/16-bit, grayscale, or BGRA frames.
+            if frame_bgr.dtype != np.uint8:
+                if frame_bgr.dtype == np.uint16:
+                    frame_bgr = (frame_bgr >> 8).astype(np.uint8)
+                else:
+                    frame_bgr = np.clip(frame_bgr, 0, 255).astype(np.uint8)
+            if frame_bgr.ndim == 2:
+                frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+            elif frame_bgr.ndim == 3 and frame_bgr.shape[2] == 4:
+                frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_BGRA2BGR)
+            elif frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
+                return  # unknown format — skip frame
+
+            # Ensure contiguous memory layout before any processing
+            if not frame_bgr.flags['C_CONTIGUOUS']:
+                frame_bgr = np.ascontiguousarray(frame_bgr)
+
+            # Downscale large frames — uploading the full 4K frame every
+            # tick is wasteful, but downscaling too hard makes burned-in
+            # text (timestamps etc.) unreadable. Cap at ~3× the canvas's
+            # actual pixel width (accounting for device pixel ratio) so
+            # we keep enough detail for crisp text after bilinear sampling.
             h, w = frame_bgr.shape[:2]
-            rgb   = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            qimg  = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
-            self._last_pixmap = QPixmap.fromImage(qimg).scaled(
-                self.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation)
-        else:
-            self._pending_frame = frame_bgr
-        self.update()
-        self._update_feed_bar()
+            dpr = self.devicePixelRatioF() or 1.0
+            max_w = max(1920, int(self.width() * dpr * 3))
+            if w > max_w:
+                scale = max_w / w
+                new_h = max(1, int(h * scale))
+                try:
+                    frame_bgr = cv2.resize(frame_bgr, (max_w, new_h),
+                                           interpolation=cv2.INTER_AREA)
+                except cv2.error:
+                    frame_bgr = cv2.resize(frame_bgr, (max_w, new_h),
+                                           interpolation=cv2.INTER_LINEAR)
+            if not _USE_GL:
+                # macOS: convert BGR → QPixmap and store for paintEvent
+                h, w = frame_bgr.shape[:2]
+                rgb   = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                qimg  = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
+                self._last_pixmap = QPixmap.fromImage(qimg).scaled(
+                    self.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation)
+            else:
+                self._pending_frame = frame_bgr
+            self.update()
+            self._update_feed_bar()
+        except Exception:
+            traceback.print_exc()
 
     def _eff_end(self):
         """Effective last frame (respects crop)."""
@@ -508,26 +613,57 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         ts  = FeedState.fmt_time(fn / max(self.feed.fps, 1))
         tot = FeedState.fmt_time(self.feed.duration_s)
         self._lbl_pos.setText(f"F{fn}  {ts} / {tot}")
-        # update scrubber range to reflect current crop
+        # update scrubber range only when crop boundaries change
         start = self.feed.crop_start_frame
         end   = self._eff_end()
-        self._feed_scrubber.blockSignals(True)
-        self._feed_scrubber.setRange(start, max(start+1, end-1))
-        self._feed_scrubber.setValue(fn)
-        self._feed_scrubber.blockSignals(False)
-        # colour the sync-point marker in the stylesheet
+        new_range = (start, max(start + 1, end - 1))
+        if getattr(self, '_last_range', None) != new_range:
+            self._last_range = new_range
+            self._feed_scrubber.blockSignals(True)
+            self._feed_scrubber.setRange(*new_range)
+            self._feed_scrubber.blockSignals(False)
+        # Don't move slider while user is dragging — it fights the drag
+        if not self._feed_scrubber.isSliderDown():
+            self._feed_scrubber.blockSignals(True)
+            self._feed_scrubber.setValue(fn)
+            self._feed_scrubber.blockSignals(False)
+        # colour the sync-point marker — only reapply stylesheet when pct changes
         if self.feed.sync_frame > 0 and end > start:
-            pct = int((self.feed.sync_frame - start) / max(end-start,1) * 100)
-            self._feed_scrubber.setStyleSheet(
-                "QSlider::groove:horizontal{background:#252530;height:3px;border-radius:2px;}"
-                f"QSlider::sub-page:horizontal{{background:qlineargradient("
-                f"x1:0,y1:0,x2:1,y2:0,"
-                f"stop:0 #47d4ff,stop:{pct/100:.3f} #47d4ff,"
-                f"stop:{pct/100+0.001:.3f} #e8ff47,stop:1 #e8ff47);"
-                "height:3px;border-radius:2px;}"
-                "QSlider::handle:horizontal{background:#d8d8e8;width:9px;height:9px;"
-                "margin:-3px 0;border-radius:5px;}")
-        self._feed_bar.update()
+            pct = int((self.feed.sync_frame - start) / max(end - start, 1) * 100)
+            if getattr(self, '_last_sync_pct', -1) != pct:
+                self._last_sync_pct = pct
+                self._feed_scrubber.setStyleSheet(
+                    "QSlider::groove:horizontal{background:#252530;height:3px;border-radius:2px;}"
+                    f"QSlider::sub-page:horizontal{{background:qlineargradient("
+                    f"x1:0,y1:0,x2:1,y2:0,"
+                    f"stop:0 #47d4ff,stop:{pct/100:.3f} #47d4ff,"
+                    f"stop:{pct/100+0.001:.3f} #e8ff47,stop:1 #e8ff47);"
+                    "height:3px;border-radius:2px;}"
+                    "QSlider::handle:horizontal{background:#d8d8e8;width:9px;height:9px;"
+                    "margin:-3px 0;border-radius:5px;}")
+
+    def _update_audio_indicator(self):
+        """Update the ♪ button appearance based on feed audio state."""
+        if self.feed.audio_path:
+            tip = os.path.basename(self.feed.audio_path)
+            if self.feed._audio_auto_extracted:
+                self._btn_audio.setStyleSheet(
+                    "QPushButton{background:rgba(71,212,255,.12);color:#47d4ff;"
+                    "border:1px solid rgba(71,212,255,.35);border-radius:3px;font-size:11px;}"
+                    "QPushButton:hover{background:rgba(71,212,255,.25);}")
+                tip = f"Auto: {tip}"
+            else:
+                self._btn_audio.setStyleSheet(
+                    "QPushButton{background:rgba(71,255,120,.12);color:#47ff78;"
+                    "border:1px solid rgba(71,255,120,.35);border-radius:3px;font-size:11px;}"
+                    "QPushButton:hover{background:rgba(71,255,120,.25);}")
+            self._btn_audio.setToolTip(tip)
+        else:
+            self._btn_audio.setStyleSheet(
+                "QPushButton{background:#1a1a24;color:#555;border:none;"
+                "border-radius:3px;font-size:11px;}"
+                "QPushButton:hover{background:#2e2e42;color:#aaa;}")
+            self._btn_audio.setToolTip("No audio — click to load .wav")
 
 
     # ── GL lifecycle (Windows/Linux only — skipped on macOS) ─────────────────
@@ -537,6 +673,11 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         """Called once by Qt after the GL context is created."""
         self._gl_ready = False   # set True only when fully initialised
         glClearColor(0.05, 0.05, 0.07, 1.0)   # near-black background
+
+        # CRITICAL: default GL_UNPACK_ALIGNMENT is 4, which causes a segfault
+        # on BGR/RGB uploads when (width * 3) is not a multiple of 4 — OpenGL
+        # reads past the buffer end. Set to 1 so any row width works.
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
 
         # Compile shaders
         self._shader = QOpenGLShaderProgram(self)
@@ -632,18 +773,31 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         if not _USE_GL or not getattr(self, '_gl_ready', False):
             return
 
+        try:
+            self._paintGL_inner()
+        except Exception:
+            traceback.print_exc()
+
+    def _paintGL_inner(self):
         glClear(GL_COLOR_BUFFER_BIT)
 
         # Upload new frame if one is waiting
         if self._pending_frame is not None:
             frame = self._pending_frame
             self._pending_frame = None
+            # Validate frame before GL upload — wrong dtype/channels = segfault
+            if (frame.ndim != 3 or frame.shape[2] != 3
+                    or frame.dtype != np.uint8 or frame.size == 0):
+                return  # display_frame should have normalized, but guard here too
             h, w = frame.shape[:2]
 
             # np.ascontiguousarray is a no-op if already C-contiguous (most frames
             # from cap.read() are). Passing the array directly to PyOpenGL avoids
             # the full 6MB .tobytes() copy that was happening on every frame.
             frame_c = np.ascontiguousarray(frame)
+            # Re-assert byte alignment — default GL_UNPACK_ALIGNMENT=4 causes
+            # an access violation on widths where (w * 3) is not a multiple of 4.
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
             glBindTexture(GL_TEXTURE_2D, self._tex_id)
             if w != self._tex_w or h != self._tex_h:
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0,
@@ -677,20 +831,27 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
         painter = QPainter(self)
         painter.beginNativePainting()
         painter.endNativePainting()
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        def _shadow(px, py, text, color, size=9):
-            painter.setFont(QFont("Courier New", size, QFont.Weight.Bold))
-            painter.setPen(QColor(0, 0, 0, 180))
-            painter.drawText(px + 1, py + 1, text)
+        def _shadow(px, py, text, color, size=11):
+            f = QFont("Courier New", size, QFont.Weight.Bold)
+            f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+            painter.setFont(f)
+            # Semi-opaque dark halo behind the text so it stays readable
+            # on bright video without producing the muddy "double-print"
+            # look of a 1px offset shadow.
+            painter.setPen(QColor(0, 0, 0, 200))
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                painter.drawText(px + dx, py + dy, text)
             painter.setPen(QColor(color))
             painter.drawText(px, py, text)
 
-        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
-        _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
+        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff", "#47ff8c"]
+        _shadow(10, 22, self.feed.label, feed_colors[self.feed.feed_id % 5])
 
         if self.is_primary:
-            _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
+            _shadow(self.width() - 90, 22, "PRIMARY", "#e8ff47")
 
         if self._bbox_rect:
             painter.setPen(QPen(QColor(232, 255, 71), 2))
@@ -713,23 +874,28 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             return
         # Draw frame pixmap centred, then text overlays
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.fillRect(self.rect(), QColor(8, 8, 14))
         if self._last_pixmap:
             x = (self.width()  - self._last_pixmap.width())  // 2
             y = (self.height() - self._last_pixmap.height()) // 2
             painter.drawPixmap(x, y, self._last_pixmap)
 
-        def _shadow(px, py, text, color, size=9):
-            painter.setFont(QFont("Courier New", size, QFont.Weight.Bold))
-            painter.setPen(QColor(0, 0, 0, 180))
-            painter.drawText(px + 1, py + 1, text)
+        def _shadow(px, py, text, color, size=11):
+            f = QFont("Courier New", size, QFont.Weight.Bold)
+            f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+            painter.setFont(f)
+            painter.setPen(QColor(0, 0, 0, 200))
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                painter.drawText(px + dx, py + dy, text)
             painter.setPen(QColor(color))
             painter.drawText(px, py, text)
 
-        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
-        _shadow(8, 18, self.feed.label, feed_colors[self.feed.feed_id % 4])
+        feed_colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff", "#47ff8c"]
+        _shadow(10, 22, self.feed.label, feed_colors[self.feed.feed_id % 5])
         if self.is_primary:
-            _shadow(self.width() - 72, 18, "PRIMARY", "#e8ff47")
+            _shadow(self.width() - 90, 22, "PRIMARY", "#e8ff47")
         if self._bbox_rect:
             painter.setPen(QPen(QColor(232, 255, 71), 2))
             painter.setBrush(QColor(232, 255, 71, 15))
@@ -787,9 +953,14 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
 # RedactPlayerQt  —  main window
 # ---------------------------------------------------------------------------
 class RedactPlayerQt(QMainWindow):
+    # Thread-safe signals for background workers to communicate with the UI
+    _log_signal        = pyqtSignal(str)
+    _audio_done_signal = pyqtSignal(int)   # feed_id
 
     def __init__(self):
         super().__init__()
+        self._log_signal.connect(self.log)
+        self._audio_done_signal.connect(self._on_audio_extracted)
         self.setWindowTitle("Redact Player")
         self.setMinimumSize(1280, 720)
         self.resize(1600, 900)
@@ -797,7 +968,7 @@ class RedactPlayerQt(QMainWindow):
         # ── feeds ──
         self.feeds: list[FeedState]      = []
         self.feed_canvases: list[FeedCanvas] = []
-        self.MAX_FEEDS = 4
+        self.MAX_FEEDS = 5
 
         # ── playback state (wall-clock approach from main.py) ──
         self.video      = None       # raw cap for primary feed playback
@@ -829,9 +1000,28 @@ class RedactPlayerQt(QMainWindow):
         # track last rendered frame to avoid reading cap when frame hasn't changed
         self._last_rendered_frame: int = -1
 
+        # Thread pool for parallel secondary feed decoding
+        from concurrent.futures import ThreadPoolExecutor
+        self._decode_pool = ThreadPoolExecutor(max_workers=4)
+
         self._temp_files: list[str] = []  # temp dirs for Unicode path copies
         self._mic_wav_path: str | None = None
         self._mic_audio_offset_s: float = 0.0
+
+        # ── synchronized audio playback ──
+        # The video plays silently on the GL canvases; audio is played by a
+        # separate QMediaPlayer kept in sync via master_pos_s. The user picks
+        # which feed's audio track is active (default: primary = feed 0).
+        self._audio_player = None
+        self._audio_output = None
+        self._audio_current_feed_id: int = 0
+        self._audio_current_source: str | None = None   # path currently loaded
+        self._audio_resync_threshold_s = 0.25           # reseek if drift > this
+        if _HAS_QT_MULTIMEDIA:
+            self._audio_player = QMediaPlayer(self)
+            self._audio_output = QAudioOutput(self)
+            self._audio_player.setAudioOutput(self._audio_output)
+            self._audio_output.setVolume(1.0)
 
         # ── face model (lazy) ──
         self._yolo_model = None
@@ -905,11 +1095,45 @@ class RedactPlayerQt(QMainWindow):
 
         lay.addStretch()
 
+        # ── audio track selector ────────────────────────────────────────
+        audio_lbl = QLabel("🔊")
+        audio_lbl.setStyleSheet("color:#888; font-size:14px; padding-right:2px;")
+        lay.addWidget(audio_lbl)
+
+        self.audio_track_combo = QComboBox()
+        self.audio_track_combo.setObjectName("audioTrackCombo")
+        self.audio_track_combo.setMinimumWidth(220)
+        self.audio_track_combo.addItem("None", -1)
+        if _HAS_QT_MULTIMEDIA:
+            self.audio_track_combo.currentIndexChanged.connect(
+                self._on_audio_track_changed)
+        else:
+            self.audio_track_combo.setEnabled(False)
+            self.audio_track_combo.setToolTip(
+                "PyQt6.QtMultimedia not available — audio playback disabled")
+        lay.addWidget(self.audio_track_combo)
+
+        btn_load_audio = QPushButton("…")
+        btn_load_audio.setObjectName("btnLoadAudio")
+        btn_load_audio.setFixedWidth(28)
+        btn_load_audio.setToolTip("Load a .wav file for the selected audio feed")
+        btn_load_audio.clicked.connect(self._load_audio_for_selected_feed)
+        lay.addWidget(btn_load_audio)
+
         btn_export = QPushButton("↑ EXPORT")
         btn_export.setObjectName("btnExport")
         btn_export.clicked.connect(self.export_fn)
         lay.addWidget(btn_export)
         return bar
+
+    def _load_audio_for_selected_feed(self):
+        """Let the user pick a .wav for whichever feed is currently selected
+        in the audio-track combo (falls back to primary if 'None' is selected)."""
+        fid = self._audio_current_feed_id if self._audio_current_feed_id >= 0 else 0
+        if not any(f.feed_id == fid for f in self.feeds):
+            self.log("No feed available to assign audio to.")
+            return
+        self._on_feed_audio_load(fid)
 
     def _build_timeline_bar(self):
         bar = QWidget(); bar.setObjectName("timelineBar"); bar.setFixedHeight(54)
@@ -1109,11 +1333,6 @@ class RedactPlayerQt(QMainWindow):
         btn_reset_crop.clicked.connect(self._reset_crop)
         lay.addWidget(btn_reset_crop)
 
-        btn_export_all = QPushButton("✂  EXPORT CROPPED VIDEOS")
-        btn_export_all.setObjectName("btnPrimary")
-        btn_export_all.clicked.connect(self._export_all_cropped)
-        lay.addWidget(btn_export_all)
-
         lay.addWidget(self._divider())
 
         # Auto-Sync OCR
@@ -1135,17 +1354,12 @@ class RedactPlayerQt(QMainWindow):
         # ── Audio Sync ──────────────────────────────────────────────────
         lay.addWidget(self._section_title("Audio Sync"))
         info_audio = QLabel(
-            "Load a .wav file for each video feed and the mic .wav. "
-            "Click DETECT ALERT to find the alert spike in each file "
-            "and compute sync offsets automatically.")
+            "Audio is auto-extracted from each video (use ♪ on the "
+            "feed bar to override with a .wav). Load the mic .wav "
+            "below, then click DETECT ALERT to sync.")
         info_audio.setWordWrap(True)
         info_audio.setStyleSheet("color:#555;font-size:10px;")
         lay.addWidget(info_audio)
-
-        # Per-feed wav rows (built dynamically in _rebuild_audio_rows)
-        self._audio_rows_layout = QVBoxLayout()
-        self._audio_rows_layout.setSpacing(4)
-        lay.addLayout(self._audio_rows_layout)
 
         # Mic wav row
         mic_row = QHBoxLayout()
@@ -1173,10 +1387,6 @@ class RedactPlayerQt(QMainWindow):
         btn_detect.clicked.connect(self._audio_sync)
         lay.addWidget(btn_detect)
 
-        btn_export_audio = QPushButton("↑  EXPORT WITH AUDIO")
-        btn_export_audio.setObjectName("btnSecondary")
-        btn_export_audio.clicked.connect(self._export_all_with_audio)
-        lay.addWidget(btn_export_audio)
 
         lay.addStretch()
 
@@ -1230,6 +1440,10 @@ class RedactPlayerQt(QMainWindow):
             feed = FeedState(feed_id=len(self.feeds), file_path=path)
         except IOError as e:
             self.log(f"ERROR loading feed: {e}"); return
+        except Exception as e:
+            self.log(f"ERROR loading feed: {e}")
+            traceback.print_exc()
+            return
 
         self.feeds.append(feed)
         role = "primary" if feed.feed_id == 0 else "viewer"
@@ -1240,15 +1454,21 @@ class RedactPlayerQt(QMainWindow):
         feed._known_start = None
         feed.offset_s     = 0.0
 
+        # Auto-extract audio from video before building viewport
+        self._auto_extract_audio(feed)
+
         self._rebuild_viewport()
         self._rebuild_sync_offsets()
         self._rebuild_feed_chips()
-        if hasattr(self, "_audio_rows_layout"):
-            self._rebuild_audio_rows()
+        self._refresh_audio_track_combo()
 
         # On first primary feed load, init metadata so Play is instant
         if feed.feed_id == 0:
-            self._init_primary(feed)
+            try:
+                self._init_primary(feed)
+            except Exception as e:
+                self.log(f"ERROR initializing primary feed: {e}")
+                traceback.print_exc()
 
     def _init_primary(self, feed0):
         """Set up playback cap for feed0.
@@ -1315,6 +1535,7 @@ class RedactPlayerQt(QMainWindow):
         if feed_id == 0:
             self.is_playing = False
             self.btn_play.setText("▶")
+            self._audio_pause()
             # Only release self.video if it's a separate cap (face-redacted path).
             # If it's feed0.cap, target.release() below will close it.
             if self.video is not None and (not self.feeds or self.video is not self.feeds[0].cap):
@@ -1345,29 +1566,37 @@ class RedactPlayerQt(QMainWindow):
         self._rebuild_viewport()
         self._rebuild_sync_offsets()
         self._rebuild_feed_chips()
-        if hasattr(self, "_audio_rows_layout"):
-            self._rebuild_audio_rows()
+        self._refresh_audio_track_combo()
+        # The combo may have snapped to a different feed — make sure the
+        # QMediaPlayer's source matches what's now selected.
+        self._load_audio_source()
 
     def _show_first_frame(self, feed):
-        feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        ret, frame = feed.cap.read()
-        if ret and feed.feed_id < len(self.feed_canvases):
-            self.feed_canvases[feed.feed_id].display_frame(frame)
-        feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        try:
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, frame = feed.cap.read()
+            if ret and frame is not None and feed.feed_id < len(self.feed_canvases):
+                self.feed_canvases[feed.feed_id].display_frame(frame)
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        except Exception:
+            traceback.print_exc()
 
     def _refresh_all_canvases(self):
         """Re-display each feed's current frame after a viewport rebuild."""
         for i, feed in enumerate(self.feeds):
             if i >= len(self.feed_canvases):
                 break
-            target_frame = feed.current_frame_num
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-            ret, frame = feed.cap.read()
-            if ret:
-                self.feed_canvases[i].display_frame(frame)
-                self.feed_canvases[i]._update_feed_bar()
-            # restore cap position
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            try:
+                target_frame = feed.current_frame_num
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                ret, frame = feed.cap.read()
+                if ret and frame is not None:
+                    self.feed_canvases[i].display_frame(frame)
+                    self.feed_canvases[i]._update_feed_bar()
+                # restore cap position
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+            except Exception:
+                traceback.print_exc()
 
     def _rebuild_viewport(self):
         while self.viewport_layout.count():
@@ -1379,8 +1608,8 @@ class RedactPlayerQt(QMainWindow):
         # Reset all possible row/column stretches so removing a feed
         # (e.g. 2-feed 1×2 → 1-feed 1×1) doesn't leave stale stretches
         # that keep the remaining canvas pinned to a fraction of the space.
-        for r in range(2): self.viewport_layout.setRowStretch(r, 0)
-        for c in range(2): self.viewport_layout.setColumnStretch(c, 0)
+        for r in range(3): self.viewport_layout.setRowStretch(r, 0)
+        for c in range(3): self.viewport_layout.setColumnStretch(c, 0)
 
         n = len(self.feeds)
         if n == 0:
@@ -1390,7 +1619,8 @@ class RedactPlayerQt(QMainWindow):
             self.viewport_layout.addWidget(ph, 0, 0)
             return
 
-        rows, cols = {1:(1,1), 2:(1,2), 3:(2,2), 4:(2,2)}.get(n, (2,2))
+        cols = max(1, math.ceil(math.sqrt(n)))
+        rows = max(1, math.ceil(n / cols))
         for r in range(rows): self.viewport_layout.setRowStretch(r, 1)
         for c in range(cols): self.viewport_layout.setColumnStretch(c, 1)
 
@@ -1402,6 +1632,7 @@ class RedactPlayerQt(QMainWindow):
             canvas.scrubRequested.connect(self._on_feed_scrub)
             canvas.syncMarkRequested.connect(self._on_feed_sync_mark)
             canvas.exportRequested.connect(self._export_feed)
+            canvas.audioLoadRequested.connect(self._on_feed_audio_load)
             self.viewport_layout.addWidget(canvas, r, c)
             self.feed_canvases.append(canvas)
 
@@ -1542,6 +1773,20 @@ class RedactPlayerQt(QMainWindow):
         if self.is_playing:
             self._last_tick           = time.time()
             self._last_rendered_frame = -1  # force first frame decode
+            self._audio_play()
+        else:
+            self._audio_pause()
+
+    @staticmethod
+    def _decode_feed_frame(feed, target_frame, always_seek=False):
+        """Decode one frame from a feed's cap (runs in thread pool)."""
+        if not always_seek:
+            cur = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
+            if abs(cur - target_frame) > 1:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        else:
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        return feed.cap.read()
 
     def _on_tick(self):
         """Wall-clock playback tick — advances master_pos_s by real elapsed time.
@@ -1557,6 +1802,12 @@ class RedactPlayerQt(QMainWindow):
         if not has_source or self.total_frames == 0:
             return
 
+        try:
+            self._on_tick_inner()
+        except Exception:
+            traceback.print_exc()
+
+    def _on_tick_inner(self):
         fps = self.fps if self.fps else 30.0
         spd = self.playback_speed
 
@@ -1577,6 +1828,7 @@ class RedactPlayerQt(QMainWindow):
             self.master_pos_s = crop_dur_s
             self.is_playing   = False
             self.btn_play.setText("▶")
+            self._audio_pause()
 
         new_frame_num = max(crop_start+1, int(self.master_pos_s * fps) + crop_start + 1)
 
@@ -1604,25 +1856,33 @@ class RedactPlayerQt(QMainWindow):
             if abs(current - expected) > 1:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, expected)
             ret, frame = cap.read()
-            if ret and self.feed_canvases:
+            if ret and frame is not None and self.feed_canvases:
                 self.feed_canvases[0].display_frame(frame)
                 feed0.current_frame_num = self.frame_num
 
-            # ── secondary feeds ────────────────────────────────────────
+            # ── secondary feeds (parallel decode) ─────────────────────
+            tasks = []
             for i, feed in enumerate(self.feeds[1:], 1):
-                # Apply feed.offset_s: positive = this feed starts later,
-                # so we subtract it to get its local playback position.
                 local_s      = self.master_pos_s - feed.offset_s
                 s_start      = feed.crop_start_frame if feed.is_cropped else 0
                 target_frame = max(0, min(int(local_s * feed.fps) + s_start,
                                           feed.total_frames - 1))
-                cur          = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
-                if abs(cur - target_frame) > 1:
-                    feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-                ret2, frame2 = feed.cap.read()
-                if ret2 and i < len(self.feed_canvases):
+                # Skip decode when this feed's target frame hasn't changed
+                if target_frame == getattr(feed, '_last_tick_frame', -1):
+                    continue
+                tasks.append((i, feed, target_frame,
+                              self._decode_pool.submit(
+                                  self._decode_feed_frame, feed, target_frame, False)))
+
+            for i, feed, target_frame, future in tasks:
+                try:
+                    ret2, frame2 = future.result(timeout=0.1)
+                except Exception:
+                    continue
+                if ret2 and frame2 is not None and i < len(self.feed_canvases):
                     self.feed_canvases[i].display_frame(frame2)
                     feed.current_frame_num = target_frame
+                    feed._last_tick_frame  = target_frame
 
         # ── scrubber + time label ──────────────────────────────────────
         if not self._scrubbing and self.total_frames:
@@ -1631,6 +1891,9 @@ class RedactPlayerQt(QMainWindow):
             self.scrubber.blockSignals(False)
         self.lbl_time.setText(
             f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
+
+        # Keep audio locked to video — re-seek if drift exceeds threshold
+        self._audio_maybe_resync()
 
     # ── scrubber ──
 
@@ -1645,6 +1908,7 @@ class RedactPlayerQt(QMainWindow):
         # During drag defer frame decoding to release; for click/keyboard render now
         if not self._scrubbing and self.feeds:
             self._render_current_frame()
+            self._sync_audio_position()
 
     def _on_scrubber_released(self):
         self._scrubbing   = False
@@ -1652,69 +1916,95 @@ class RedactPlayerQt(QMainWindow):
         self.master_pos_s = self.frame_num / fps
         if self.feeds:
             self._render_current_frame()
+            self._sync_audio_position()
 
     def _on_speed_change(self, val):
         speed_map = {"0.25×": 0.25, "0.5×": 0.5, "1×": 1.0, "2×": 2.0, "3×": 3.0}
         self.playback_speed = speed_map.get(val, 1.0)
         self._last_tick     = time.time()
         self.log(f"Speed: {self.playback_speed}×")
+        if self._audio_player is not None:
+            try:
+                self._audio_player.setPlaybackRate(float(self.playback_speed))
+            except Exception:
+                traceback.print_exc()
 
     # ── frame stepping ──
 
     def next_frame_fn(self):
         if not self.feeds: return
         self.is_playing = False; self.btn_play.setText("▶")
+        self._audio_pause()
         fps = self.fps if self.fps else 30.0
         self.frame_num    = min(self.frame_num + 1, self.total_frames)
         self.master_pos_s = (self.frame_num - 1) / fps
         self._render_current_frame()
+        self._sync_audio_position()
 
     def prev_frame_fn(self):
         if not self.feeds: return
         self.is_playing = False; self.btn_play.setText("▶")
+        self._audio_pause()
         fps = self.fps if self.fps else 30.0
         self.frame_num    = max(1, self.frame_num - 1)
         self.master_pos_s = (self.frame_num - 1) / fps
         self._render_current_frame()
+        self._sync_audio_position()
 
     def skip_forward_fn(self):
         if not self.feeds: return
         self.is_playing = False; self.btn_play.setText("▶")
+        self._audio_pause()
         fps = self.fps if self.fps else 30.0
         self.frame_num    = min(self.frame_num + int(10 * fps), self.total_frames)
         self.master_pos_s = (self.frame_num - 1) / fps
         self._render_current_frame()
+        self._sync_audio_position()
 
     def skip_backward_fn(self):
         if not self.feeds: return
         self.is_playing = False; self.btn_play.setText("▶")
+        self._audio_pause()
         fps = self.fps if self.fps else 30.0
         self.frame_num    = max(1, self.frame_num - int(10 * fps))
         self.master_pos_s = (self.frame_num - 1) / fps
         self._render_current_frame()
+        self._sync_audio_position()
 
     def _render_current_frame(self):
         """Seek all caps to frame_num and render one frame."""
         if not self.feeds: return
-        fps = self.fps if self.fps else 30.0
+        try:
+            fps = self.fps if self.fps else 30.0
 
-        feed0 = self.feeds[0]
-        cap   = self.video if (self.video and self.video.isOpened()) else feed0.cap
-        cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
-        ret, frame = cap.read()
-        if ret and self.feed_canvases:
-            self.feed_canvases[0].display_frame(frame)
-            feed0.current_frame_num = self.frame_num
+            feed0 = self.feeds[0]
+            cap   = self.video if (self.video and self.video.isOpened()) else feed0.cap
+            cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
+            ret, frame = cap.read()
+            if ret and frame is not None and self.feed_canvases:
+                self.feed_canvases[0].display_frame(frame)
+                feed0.current_frame_num = self.frame_num
 
-        master_time_s = (self.frame_num - 1) / fps
-        for i, feed in enumerate(self.feeds[1:], 1):
-            local_s      = master_time_s - feed.offset_s
-            target_frame = max(0, min(int(local_s * feed.fps), feed.total_frames - 1))
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-            ret2, frame2 = feed.cap.read()
-            if ret2 and i < len(self.feed_canvases):
-                self.feed_canvases[i].display_frame(frame2)
-                feed.current_frame_num = target_frame
+            master_time_s = (self.frame_num - 1) / fps
+
+            tasks = []
+            for i, feed in enumerate(self.feeds[1:], 1):
+                local_s      = master_time_s - feed.offset_s
+                target_frame = max(0, min(int(local_s * feed.fps), feed.total_frames - 1))
+                tasks.append((i, feed, target_frame,
+                              self._decode_pool.submit(
+                                  self._decode_feed_frame, feed, target_frame, True)))
+
+            for i, feed, target_frame, future in tasks:
+                try:
+                    ret2, frame2 = future.result(timeout=0.15)
+                except Exception:
+                    continue
+                if ret2 and frame2 is not None and i < len(self.feed_canvases):
+                    self.feed_canvases[i].display_frame(frame2)
+                    feed.current_frame_num = target_frame
+        except Exception:
+            traceback.print_exc()
 
         self.scrubber.blockSignals(True)
         self.scrubber.setValue(self.frame_num)
@@ -1734,6 +2024,7 @@ class RedactPlayerQt(QMainWindow):
         self.frame_num    = max(1, min(target, self.total_frames))
         self.master_pos_s = (self.frame_num - 1) / fps
         self._render_current_frame()
+        self._sync_audio_position()
         self.log(f"Jumped to {h:02d}:{m:02d}:{s:02d}")
 
     # ------------------------------------------------------------------ #
@@ -2099,24 +2390,19 @@ class RedactPlayerQt(QMainWindow):
     # ── Per-feed scrub / sync-mark ──────────────────────────────────────────
 
     def _on_feed_scrub(self, feed_id: int, frame: int):
-        """Seek one feed to a specific frame, keeping each feed's play-position independent.
+        """Seek one feed to a specific frame.
 
-        Primary feed  → updates master clock so play resumes from here.
-        Secondary feed → recalculates offset_s so its scrubbed position is
-                         preserved when the master clock resumes playback.
+        Lightweight: updates frame number and clock/offset immediately (cheap).
+        The expensive decode (cap.set + cap.read) is throttled to ~25fps so
+        dragging the slider stays smooth even for 4K H.264 files.
         """
         feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
         if not feed: return
         self.is_playing = False; self.btn_play.setText("▶")
         frame = max(feed.crop_start_frame, min(frame, self._feed_eff_end(feed)-1))
         feed.current_frame_num = frame
-        feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-        ret, img = feed.cap.read()
-        if ret and feed_id < len(self.feed_canvases):
-            self.feed_canvases[feed_id].display_frame(img)
 
         if feed_id == 0:
-            # Primary: move master clock to match
             fps = feed.fps if feed.fps else 30.0
             self.frame_num    = frame
             self.master_pos_s = frame / fps
@@ -2126,15 +2412,46 @@ class RedactPlayerQt(QMainWindow):
             self.lbl_time.setText(
                 f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
         else:
-            # Secondary: adjust offset so this feed plays from `frame` when
-            # master resumes.  Formula derived from _on_tick:
-            #   target_frame = int((master_pos_s - offset_s) * fps) + s_start
-            # → offset_s = master_pos_s - (frame - s_start) / fps
             fps    = feed.fps if feed.fps else 30.0
             s_start = feed.crop_start_frame if feed.is_cropped else 0
             feed.offset_s = self.master_pos_s - (frame - s_start) / fps
 
-        if hasattr(self,"_sync_status_layout"): self._refresh_sync_panel()
+        # Throttle the expensive seek+decode to at most every 40ms (~25fps).
+        # The slider position and clock update above are instant so the UI
+        # stays responsive even while the decode is deferred.
+        self._pending_scrub = (feed_id, frame)
+        now = time.time()
+        if now - getattr(self, '_last_scrub_decode_t', 0) >= 0.04:
+            self._do_scrub_decode()
+        else:
+            if not hasattr(self, '_scrub_timer'):
+                self._scrub_timer = QTimer(self)
+                self._scrub_timer.setSingleShot(True)
+                self._scrub_timer.timeout.connect(self._do_scrub_decode)
+            if not self._scrub_timer.isActive():
+                self._scrub_timer.start(40)
+
+    def _do_scrub_decode(self):
+        """Execute the pending throttled scrub decode."""
+        pending = getattr(self, '_pending_scrub', None)
+        if not pending:
+            return
+        feed_id, frame = pending
+        self._pending_scrub = None
+        self._last_scrub_decode_t = time.time()
+
+        feed = next((f for f in self.feeds if f.feed_id == feed_id), None)
+        if not feed:
+            return
+        try:
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+            ret, img = feed.cap.read()
+            if ret and img is not None and feed_id < len(self.feed_canvases):
+                self.feed_canvases[feed_id].display_frame(img)
+        except Exception:
+            traceback.print_exc()
+        if hasattr(self, "_sync_status_layout"):
+            self._refresh_sync_panel()
 
     def _on_feed_sync_mark(self, feed_id: int):
         """Mark this feed's current frame as its sync point."""
@@ -2478,44 +2795,65 @@ class RedactPlayerQt(QMainWindow):
     #  Audio Sync
     # ------------------------------------------------------------------ #
 
-    def _rebuild_audio_rows(self):
-        """Rebuild per-feed wav load buttons in the SYNC tab."""
-        if not hasattr(self, "_audio_rows_layout"):
+    def _auto_extract_audio(self, feed):
+        """Start audio extraction in a background thread (non-blocking)."""
+        ff = self._get_ffmpeg()
+        if not ff:
             return
-        while self._audio_rows_layout.count():
-            item = self._audio_rows_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        self._decode_pool.submit(self._do_extract_audio, feed, ff)
 
-        colors = ["#e8ff47", "#47d4ff", "#ff8c47", "#bf47ff"]
-        for feed in self.feeds:
-            row = QWidget()
-            rl  = QHBoxLayout(row)
-            rl.setContentsMargins(0, 0, 0, 0); rl.setSpacing(4)
+    def _do_extract_audio(self, feed, ff):
+        """Background worker: probe for audio stream and extract to temp .wav.
 
-            color = colors[feed.feed_id % 4]
-            lbl   = QLabel(f"<span style='color:{color}'>●</span> {feed.label}")
-            lbl.setTextFormat(Qt.TextFormat.RichText)
-            lbl.setStyleSheet("font-size:10px;min-width:80px;")
+        Runs in ThreadPoolExecutor — must NOT call any Qt widget methods
+        directly.  Use self._log_signal / self._audio_done_signal instead.
+        """
+        feed_id = feed.feed_id
+        try:
+            result = subprocess.run(
+                [ff, "-i", feed.file_path, "-hide_banner"],
+                capture_output=True, text=True, timeout=10)
+            if "Audio:" not in result.stderr:
+                self._log_signal.emit(
+                    f"Feed {feed_id+1}: no audio track in video")
+                return
+        except Exception:
+            return
 
-            path_lbl = QLabel(
-                os.path.basename(feed.audio_path) if feed.audio_path else "no .wav")
-            path_lbl.setStyleSheet("color:#555;font-size:9px;")
-            path_lbl.setWordWrap(True)
+        tmp_dir = os.path.join(tempfile.gettempdir(), "redact_player_audio")
+        os.makedirs(tmp_dir, exist_ok=True)
+        base = os.path.splitext(os.path.basename(feed.file_path))[0]
+        wav_path = os.path.join(tmp_dir, f"{base}_feed{feed_id}.wav")
 
-            btn = QPushButton("…")
-            btn.setFixedWidth(26)
-            btn.setObjectName("btnSecondary")
-            btn.clicked.connect(
-                lambda _, fid=feed.feed_id, pl=path_lbl: self._load_feed_wav(fid, pl))
+        try:
+            subprocess.run(
+                [ff, "-y", "-i", feed.file_path, "-vn",
+                 "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "1", wav_path],
+                capture_output=True, timeout=300)
+            if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 44:
+                feed.audio_path = wav_path
+                feed._audio_auto_extracted = True
+                self._audio_done_signal.emit(feed_id)
+        except Exception as e:
+            self._log_signal.emit(
+                f"Feed {feed_id+1}: audio extraction failed: {e}")
 
-            rl.addWidget(lbl)
-            rl.addWidget(path_lbl, stretch=1)
-            rl.addWidget(btn)
-            self._audio_rows_layout.addWidget(row)
+    def _on_audio_extracted(self, feed_id: int):
+        """Called on main thread after background audio extraction finishes."""
+        feed = next((f for f in self.feeds if f.feed_id == feed_id), None)
+        if not feed or not feed.audio_path:
+            return
+        self.log(f"Feed {feed_id+1}: audio extracted from video")
+        if feed_id < len(self.feed_canvases):
+            self.feed_canvases[feed_id]._update_audio_indicator()
+        # Refresh the audio track combo and (re)load the active source if this
+        # feed is the one currently selected.
+        self._refresh_audio_track_combo()
+        if feed_id == self._audio_current_feed_id:
+            self._load_audio_source()
 
-    def _load_feed_wav(self, feed_id: int, path_lbl):
-        """Open file dialog to attach a .wav to one feed."""
+    def _on_feed_audio_load(self, feed_id: int):
+        """Open file dialog to load a .wav for a feed (overrides auto-extracted)."""
         path, _ = QFileDialog.getOpenFileName(
             self, f"Select .wav for Feed {feed_id+1}", "./", "WAV files (*.wav)")
         if not path:
@@ -2523,8 +2861,131 @@ class RedactPlayerQt(QMainWindow):
         feed = next((f for f in self.feeds if f.feed_id == feed_id), None)
         if feed:
             feed.audio_path = path
-            path_lbl.setText(os.path.basename(path))
-            self.log(f"Feed {feed_id+1} audio: {path}")
+            feed._audio_auto_extracted = False
+            self.log(f"Feed {feed_id+1} audio: {os.path.basename(path)}")
+            if feed_id < len(self.feed_canvases):
+                self.feed_canvases[feed_id]._update_audio_indicator()
+            self._refresh_audio_track_combo()
+            if feed_id == self._audio_current_feed_id:
+                self._load_audio_source()
+
+    # ── audio playback (QMediaPlayer, synced to master_pos_s) ──
+
+    def _refresh_audio_track_combo(self):
+        """Rebuild the audio-track dropdown to match current feeds."""
+        combo = getattr(self, "audio_track_combo", None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("None", -1)
+        for feed in self.feeds:
+            label = f"Feed {feed.feed_id + 1}: {feed.label}"
+            if not feed.audio_path:
+                label += "  (no audio)"
+            combo.addItem(label, feed.feed_id)
+        # Restore previous selection if still present
+        idx = combo.findData(self._audio_current_feed_id)
+        if idx < 0:
+            # Fall back to primary feed if available, else None
+            idx = combo.findData(0) if self.feeds else 0
+            self._audio_current_feed_id = combo.itemData(idx) if idx >= 0 else -1
+        combo.setCurrentIndex(max(0, idx))
+        combo.blockSignals(False)
+
+    def _on_audio_track_changed(self, idx: int):
+        if not hasattr(self, "audio_track_combo"):
+            return
+        feed_id = self.audio_track_combo.itemData(idx)
+        if feed_id is None:
+            feed_id = -1
+        self._audio_current_feed_id = int(feed_id)
+        self._load_audio_source()
+
+    def _load_audio_source(self):
+        """Point the QMediaPlayer at the currently selected feed's audio."""
+        if self._audio_player is None:
+            return
+        fid = self._audio_current_feed_id
+        feed = next((f for f in self.feeds if f.feed_id == fid), None)
+        src = feed.audio_path if feed else None
+        if src == self._audio_current_source:
+            return
+        self._audio_current_source = src
+        if src and os.path.isfile(src):
+            self._audio_player.setSource(QUrl.fromLocalFile(os.path.abspath(src)))
+            self._sync_audio_position()
+            if self.is_playing:
+                self._audio_player.play()
+        else:
+            self._audio_player.stop()
+            self._audio_player.setSource(QUrl())
+
+    def _audio_feed_time_s(self) -> float | None:
+        """Position (seconds) within the active feed's audio file that matches
+        the current master playback time. Returns None if no active feed."""
+        fid = self._audio_current_feed_id
+        feed = next((f for f in self.feeds if f.feed_id == fid), None)
+        if feed is None:
+            return None
+        fps = feed.fps or 30.0
+        if fid == 0:
+            # Primary: master_pos_s is already in primary-video time, but the
+            # scrubber range starts at crop_start, so add crop_start offset.
+            base = (feed.crop_start_frame / fps) if feed.is_cropped else 0.0
+            return max(0.0, self.master_pos_s + base)
+        # Secondary feed: apply its sync offset so playback stays in lockstep.
+        local = self.master_pos_s - feed.offset_s
+        if feed.is_cropped:
+            local += feed.crop_start_frame / fps
+        return max(0.0, local)
+
+    def _sync_audio_position(self):
+        """Seek the audio player to match the current video position."""
+        if self._audio_player is None or not self._audio_current_source:
+            return
+        t = self._audio_feed_time_s()
+        if t is None:
+            return
+        try:
+            self._audio_player.setPosition(int(t * 1000))
+        except Exception:
+            traceback.print_exc()
+
+    def _audio_play(self):
+        if self._audio_player is None or not self._audio_current_source:
+            return
+        self._sync_audio_position()
+        try:
+            self._audio_player.setPlaybackRate(float(self.playback_speed))
+            self._audio_player.play()
+        except Exception:
+            traceback.print_exc()
+
+    def _audio_pause(self):
+        if self._audio_player is None:
+            return
+        try:
+            self._audio_player.pause()
+        except Exception:
+            traceback.print_exc()
+
+    def _audio_maybe_resync(self):
+        """Called each tick during playback: re-seek if audio drifts beyond
+        the threshold (e.g. after a hiccup or speed change)."""
+        if (self._audio_player is None
+                or not self._audio_current_source
+                or self._audio_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+            return
+        t = self._audio_feed_time_s()
+        if t is None:
+            return
+        cur = self._audio_player.position() / 1000.0
+        if abs(cur - t) > self._audio_resync_threshold_s:
+            try:
+                self._audio_player.setPosition(int(t * 1000))
+            except Exception:
+                traceback.print_exc()
 
     def _load_mic_wav(self):
         """Open file dialog to load the standalone mic .wav."""
