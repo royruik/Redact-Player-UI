@@ -15,6 +15,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import faulthandler
 
@@ -144,6 +145,11 @@ class FeedState:
             raise IOError(f"Cannot open video: {file_path}")
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.cap          = cap
+        # Serializes all access to `cap` — cv2.VideoCapture is NOT thread-safe,
+        # and both the FeedDecodeThread and UI-thread scrub/render paths seek+read
+        # this cap. Without the lock, concurrent seeks corrupt the cap's internal
+        # position, producing frozen frames on the feed being scrubbed.
+        self.cap_lock     = threading.Lock()
         self.fps          = cap.get(cv2.CAP_PROP_FPS) or 30.0
         self.total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         self.frame_w      = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -378,7 +384,8 @@ class FeedDecodeThread(_threading.Thread):
     def stop(self): self._stop.set(); self._req.put_nowait(-1)
 
     def run(self):
-        cap = self._feed.cap
+        feed = self._feed
+        cap = feed.cap
         last = -1
         while not self._stop.is_set():
             try:
@@ -387,23 +394,27 @@ class FeedDecodeThread(_threading.Thread):
                 continue
             if fn < 0 or self._stop.is_set():
                 break
-            
-            # --- NEW SEEKING LOGIC ---
-            cur_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-            
-            if cur_pos == fn:
-                # Already at the correct frame, do nothing before read
-                pass
-            elif 0 < (fn - cur_pos) <= 30:
-                # Small forward jump: use grab() to fast-forward without decoding pixels
-                for _ in range(fn - cur_pos):
-                    cap.grab()
-            else:
-                # Backward jump or large scrub: full pipeline seek required
-                cap.set(cv2.CAP_PROP_POS_FRAMES, fn)
-            # -------------------------
 
-            ret, frame = cap.read()
+            # Serialize cap access — UI-thread scrub/render paths also touch
+            # this cap. Without the lock, concurrent seeks race and freeze
+            # the feed being scrubbed.
+            with feed.cap_lock:
+                # --- NEW SEEKING LOGIC ---
+                cur_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
+
+                if cur_pos == fn:
+                    # Already at the correct frame, do nothing before read
+                    pass
+                elif 0 < (fn - cur_pos) <= 30:
+                    # Small forward jump: grab() fast-forwards without decoding pixels
+                    for _ in range(fn - cur_pos):
+                        cap.grab()
+                else:
+                    # Backward jump or large scrub: full pipeline seek required
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, fn)
+                # -------------------------
+
+                ret, frame = cap.read()
             if ret and frame is not None and fn != last:
                 last = fn
                 try: self._result.get_nowait()  # drop stale result
@@ -719,14 +730,15 @@ class FeedCanvas(QOpenGLWidget if _USE_GL else QLabel):
             if getattr(self, '_last_sync_pct', -1) != pct:
                 self._last_sync_pct = pct
                 self._feed_scrubber.setStyleSheet(
-                    "QSlider::groove:horizontal{background:#252530;height:3px;border-radius:2px;}"
+                    "QSlider::groove:horizontal{background:#2a2a38;height:6px;border-radius:3px;}"
                     f"QSlider::sub-page:horizontal{{background:qlineargradient("
                     f"x1:0,y1:0,x2:1,y2:0,"
                     f"stop:0 #47d4ff,stop:{pct/100:.3f} #47d4ff,"
                     f"stop:{pct/100+0.001:.3f} #e8ff47,stop:1 #e8ff47);"
-                    "height:3px;border-radius:2px;}"
-                    "QSlider::handle:horizontal{background:#d8d8e8;width:9px;height:9px;"
-                    "margin:-3px 0;border-radius:5px;}")
+                    "height:6px;border-radius:3px;}"
+                    "QSlider::handle:horizontal{background:#d8d8e8;width:14px;height:14px;"
+                    "margin:-4px 0;border-radius:7px;}"
+                    "QSlider::handle:horizontal:hover{background:#ffffff;}")
 
     def _update_audio_indicator(self):
         """Update the ♪ button appearance based on feed audio state."""
@@ -1662,11 +1674,12 @@ class RedactPlayerQt(QMainWindow):
 
     def _show_first_frame(self, feed):
         try:
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ret, frame = feed.cap.read()
+            with feed.cap_lock:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ret, frame = feed.cap.read()
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             if ret and frame is not None and feed.feed_id < len(self.feed_canvases):
                 self.feed_canvases[feed.feed_id].display_frame(frame)
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         except Exception:
             traceback.print_exc()
 
@@ -1677,13 +1690,14 @@ class RedactPlayerQt(QMainWindow):
                 break
             try:
                 target_frame = feed.current_frame_num
-                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-                ret, frame = feed.cap.read()
+                with feed.cap_lock:
+                    feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                    ret, frame = feed.cap.read()
+                    # restore cap position
+                    feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
                 if ret and frame is not None:
                     self.feed_canvases[i].display_frame(frame)
                     self.feed_canvases[i]._update_feed_bar()
-                # restore cap position
-                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
             except Exception:
                 traceback.print_exc()
 
@@ -1869,18 +1883,19 @@ class RedactPlayerQt(QMainWindow):
     @staticmethod
     def _decode_feed_frame(feed, target_frame, always_seek=False):
         """Decode one frame from a feed's cap (runs in thread pool)."""
-        if not always_seek:
-            cur = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
-            if cur == target_frame:
-                pass
-            elif 0 < (target_frame - cur) <= 30:
-                for _ in range(target_frame - cur):
-                    feed.cap.grab()
+        with feed.cap_lock:
+            if not always_seek:
+                cur = int(feed.cap.get(cv2.CAP_PROP_POS_FRAMES))
+                if cur == target_frame:
+                    pass
+                elif 0 < (target_frame - cur) <= 30:
+                    for _ in range(target_frame - cur):
+                        feed.cap.grab()
+                else:
+                    feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
             else:
                 feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-        else:
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-        return feed.cap.read()
+            return feed.cap.read()
 
     def _on_tick(self):
         """Wall-clock playback tick — advances master_pos_s by real elapsed time.
@@ -2064,12 +2079,19 @@ class RedactPlayerQt(QMainWindow):
             fps = self.fps if self.fps else 30.0
 
             feed0 = self.feeds[0]
-            cap   = self.video if (self.video and self.video.isOpened()) else feed0.cap
-            cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
-            ret, frame = cap.read()
+            use_feed_cap = not (self.video and self.video.isOpened())
+            cap = feed0.cap if use_feed_cap else self.video
+            if use_feed_cap:
+                with feed0.cap_lock:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
+                    ret, frame = cap.read()
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
+                ret, frame = cap.read()
             if ret and frame is not None and self.feed_canvases:
                 self.feed_canvases[0].display_frame(frame)
                 feed0.current_frame_num = self.frame_num
+                feed0._last_req_frame = self.frame_num - 1
 
             master_time_s = (self.frame_num - 1) / fps
 
@@ -2530,10 +2552,16 @@ class RedactPlayerQt(QMainWindow):
         if not feed:
             return
         try:
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-            ret, img = feed.cap.read()
+            with feed.cap_lock:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+                ret, img = feed.cap.read()
             if ret and img is not None and feed_id < len(self.feed_canvases):
                 self.feed_canvases[feed_id].display_frame(img)
+            # Keep the decode-thread's internal "last requested frame" tracker
+            # in sync so the next playback tick doesn't immediately re-seek
+            # back to an outdated position.
+            feed._last_req_frame = frame
+            feed.current_frame_num = frame
         except Exception:
             traceback.print_exc()
         if hasattr(self, "_sync_status_layout"):
@@ -2864,16 +2892,19 @@ class RedactPlayerQt(QMainWindow):
         for sec in [0, 1, 2, 3, 5, 8, 10, 15, 20]:
             frame_idx = int(sec * feed.fps)
             if frame_idx >= feed.total_frames: break
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-            ret, frame = feed.cap.read()
+            with feed.cap_lock:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                ret, frame = feed.cap.read()
             if not ret: continue
             dt = self._extract_timestamp_from_frame(frame)
             if dt is not None:
                 dt_at_zero = dt - timedelta(seconds=sec)
                 self.log(f"  [{feed.label}] frame@{sec}s → {dt}  (start≈{dt_at_zero})")
-                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                with feed.cap_lock:
+                    feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 return dt_at_zero
-        feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        with feed.cap_lock:
+            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         return None
 
 
@@ -2957,6 +2988,11 @@ class RedactPlayerQt(QMainWindow):
 
     # ── audio playback (QMediaPlayer, synced to master_pos_s) ──
 
+    # Sentinel for the "Mic" entry in the audio-track combo (feed_ids are ≥0,
+    # and -1 is already "None"). When Mic is loaded it is treated as the
+    # preferred primary audio track.
+    MIC_TRACK_ID = -2
+
     def _refresh_audio_track_combo(self):
         """Rebuild the audio-track dropdown to match current feeds."""
         combo = getattr(self, "audio_track_combo", None)
@@ -2965,6 +3001,11 @@ class RedactPlayerQt(QMainWindow):
         combo.blockSignals(True)
         combo.clear()
         combo.addItem("None", -1)
+        # Mic.wav, if loaded, is listed first so it reads as the primary source.
+        if self._mic_wav_path:
+            combo.addItem(
+                f"Mic: {os.path.basename(self._mic_wav_path)}",
+                self.MIC_TRACK_ID)
         for feed in self.feeds:
             label = f"Feed {feed.feed_id + 1}: {feed.label}"
             if not feed.audio_path:
@@ -2973,8 +3014,11 @@ class RedactPlayerQt(QMainWindow):
         # Restore previous selection if still present
         idx = combo.findData(self._audio_current_feed_id)
         if idx < 0:
-            # Fall back to primary feed if available, else None
-            idx = combo.findData(0) if self.feeds else 0
+            # Fall back: prefer mic if loaded, else primary feed, else None
+            if self._mic_wav_path:
+                idx = combo.findData(self.MIC_TRACK_ID)
+            elif self.feeds:
+                idx = combo.findData(0)
             self._audio_current_feed_id = combo.itemData(idx) if idx >= 0 else -1
         combo.setCurrentIndex(max(0, idx))
         combo.blockSignals(False)
@@ -2989,12 +3033,16 @@ class RedactPlayerQt(QMainWindow):
         self._load_audio_source()
 
     def _load_audio_source(self):
-        """Point the QMediaPlayer at the currently selected feed's audio."""
+        """Point the QMediaPlayer at the currently selected audio source
+        (a feed's audio_path, or the standalone Mic.wav)."""
         if self._audio_player is None:
             return
         fid = self._audio_current_feed_id
-        feed = next((f for f in self.feeds if f.feed_id == fid), None)
-        src = feed.audio_path if feed else None
+        if fid == self.MIC_TRACK_ID:
+            src = self._mic_wav_path
+        else:
+            feed = next((f for f in self.feeds if f.feed_id == fid), None)
+            src = feed.audio_path if feed else None
         if src == self._audio_current_source:
             return
         self._audio_current_source = src
@@ -3008,9 +3056,19 @@ class RedactPlayerQt(QMainWindow):
             self._audio_player.setSource(QUrl())
 
     def _audio_feed_time_s(self) -> float | None:
-        """Position (seconds) within the active feed's audio file that matches
-        the current master playback time. Returns None if no active feed."""
+        """Position (seconds) within the active audio file that matches the
+        current master playback time. Returns None if no active source."""
         fid = self._audio_current_feed_id
+        if fid == self.MIC_TRACK_ID:
+            # Mic.wav is independent of any feed's video; its position within
+            # the wav file at master_pos_s=0 is (ref_crop_start - mic_offset).
+            # If that goes negative (mic starts after the common window), the
+            # mic is already trimmed to start at zero — matches _export_mic_wav.
+            mic_offset = getattr(self, "_mic_audio_offset_s", 0.0)
+            ref_start = 0.0
+            if self.feeds and self.feeds[0].is_cropped and self.feeds[0].fps:
+                ref_start = self.feeds[0].crop_start_frame / self.feeds[0].fps
+            return max(0.0, self.master_pos_s + ref_start - mic_offset)
         feed = next((f for f in self.feeds if f.feed_id == fid), None)
         if feed is None:
             return None
@@ -3082,6 +3140,12 @@ class RedactPlayerQt(QMainWindow):
         self._mic_wav_path = path
         self._mic_path_lbl.setText(os.path.basename(path))
         self.log(f"Mic audio: {path}")
+        # When Mic.wav is loaded, promote it to the primary playback source so
+        # the user hears the dedicated mic track instead of whichever feed's
+        # embedded audio was previously active.
+        self._audio_current_feed_id = self.MIC_TRACK_ID
+        self._refresh_audio_track_combo()
+        self._load_audio_source()
 
     def _find_alert_time(self, wav_path: str, search_minutes: float = 5.0):
         """
@@ -3498,8 +3562,9 @@ class RedactPlayerQt(QMainWindow):
             if not feed.is_cropped:
                 continue
             feed.current_frame_num = feed.crop_start_frame
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
-            ret, img = feed.cap.read()
+            with feed.cap_lock:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
+                ret, img = feed.cap.read()
             if ret and i < len(self.feed_canvases):
                 self.feed_canvases[i].display_frame(img)
                 self.feed_canvases[i]._update_feed_bar()
