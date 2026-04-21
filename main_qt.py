@@ -1232,39 +1232,69 @@ class RedactPlayerQt(QMainWindow):
         self._on_feed_audio_load(fid)
 
     def _build_timeline_bar(self):
-        bar = QWidget(); bar.setObjectName("timelineBar"); bar.setFixedHeight(54)
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+        # Two-row bar: (1) master scrubber + time label spanning all feeds,
+        # (2) transport buttons + speed. The master scrubber is the single
+        # authoritative control over the shared clock for every loaded feed.
+        bar = QWidget(); bar.setObjectName("timelineBar"); bar.setFixedHeight(82)
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(12, 4, 12, 4); outer.setSpacing(2)
 
-        self.lbl_time = QLabel("00:00:00 / 00:00:00")
-        self.lbl_time.setObjectName("timelineTime")
-        self.lbl_time.hide()   # timestamp shown on per-feed bars instead
+        # ── row 1: master scrubber (general control over all 4 feeds) ──
+        row1 = QWidget(); row1.setObjectName("timelineBar")
+        r1l  = QHBoxLayout(row1)
+        r1l.setContentsMargins(0, 0, 0, 0); r1l.setSpacing(8)
+
+        self.lbl_master_time = QLabel("00:00:00 / 00:00:00")
+        self.lbl_master_time.setStyleSheet(
+            "color:#aaa;font-size:10pt;font-family:'Courier New';")
+        r1l.addWidget(self.lbl_master_time)
 
         self.scrubber = QSlider(Qt.Orientation.Horizontal)
         self.scrubber.setRange(0, 1)
         self.scrubber.setValue(0)
+        self.scrubber.setStyleSheet(
+            "QSlider::groove:horizontal{background:#2a2a38;height:8px;border-radius:4px;}"
+            "QSlider::sub-page:horizontal{background:#e8ff47;height:8px;border-radius:4px;}"
+            "QSlider::handle:horizontal{background:#ffffff;width:16px;height:16px;"
+            "margin:-4px 0;border-radius:8px;}"
+            "QSlider::handle:horizontal:hover{background:#e8ff47;}")
         self.scrubber.sliderPressed.connect(lambda: setattr(self, '_scrubbing', True))
         self.scrubber.sliderReleased.connect(self._on_scrubber_released)
         self.scrubber.valueChanged.connect(self._on_scrubber_moved)
-        self.scrubber.hide()   # hidden — position tracked internally; per-feed scrubbers used instead
+        r1l.addWidget(self.scrubber, stretch=1)
 
-        lay.addStretch(1)      # push buttons to centre
+        # Hidden legacy label kept so pre-existing code setting self.lbl_time
+        # (e.g. _on_scrubber_moved, _set_sync_point) doesn't error out.
+        self.lbl_time = QLabel("00:00:00 / 00:00:00")
+        self.lbl_time.setObjectName("timelineTime")
+        self.lbl_time.hide()
+
+        outer.addWidget(row1)
+
+        # ── row 2: transport controls ──
+        row2 = QWidget(); row2.setObjectName("timelineBar")
+        lay  = QHBoxLayout(row2)
+        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+        lay.addStretch(1)
+
         ctrl = QWidget(); ctrl.setObjectName("timelineBar")
         cl   = QHBoxLayout(ctrl)
         cl.setContentsMargins(12, 0, 12, 0); cl.setSpacing(4)
 
-        def _btn(text, cb, main=False):
+        def _btn(text, cb, main=False, tip=""):
             b = QPushButton(text)
             b.setObjectName("ctrlBtnMain" if main else "ctrlBtn")
+            if tip: b.setToolTip(tip)
             b.clicked.connect(cb)
             cl.addWidget(b)
             return b
 
-        _btn("◀◀", self.skip_backward_fn)
-        _btn("◀",  self.prev_frame_fn)
-        self.btn_play = _btn("▶", self.play_pause, main=True)
-        _btn("▶",  self.next_frame_fn)
-        _btn("▶▶", self.skip_forward_fn)
+        _btn("◀◀", self.skip_backward_fn, tip="Skip back 10 s (all feeds)")
+        _btn("◀",  self.prev_frame_fn,    tip="Previous frame (all feeds)")
+        self.btn_play = _btn("▶", self.play_pause, main=True,
+                             tip="Play / pause all loaded feeds together")
+        _btn("▶",  self.next_frame_fn,    tip="Next frame (all feeds)")
+        _btn("▶▶", self.skip_forward_fn,  tip="Skip forward 10 s (all feeds)")
         cl.addSpacing(6)
 
         self.speed_box = QComboBox()
@@ -1274,7 +1304,8 @@ class RedactPlayerQt(QMainWindow):
         cl.addWidget(self.speed_box)
 
         lay.addWidget(ctrl)
-        lay.addStretch(1)      # balance left stretch so buttons stay centred
+        lay.addStretch(1)
+        outer.addWidget(row2)
         return bar
 
     def _build_right_panel(self):
@@ -1428,6 +1459,16 @@ class RedactPlayerQt(QMainWindow):
         btn_reset_crop.setObjectName("btnSecondary")
         btn_reset_crop.clicked.connect(self._reset_crop)
         lay.addWidget(btn_reset_crop)
+
+        self._btn_unlock_feeds = QPushButton("🔓  UNLOCK FEED CONTROLS")
+        self._btn_unlock_feeds.setObjectName("btnSecondary")
+        self._btn_unlock_feeds.setToolTip(
+            "Temporarily unlock per-feed sliders and step buttons.\n"
+            "Warning: scrubbing a secondary feed will alter its sync offset.")
+        self._btn_unlock_feeds.setCheckable(True)
+        self._btn_unlock_feeds.setChecked(False)
+        self._btn_unlock_feeds.clicked.connect(self._toggle_feed_lock)
+        lay.addWidget(self._btn_unlock_feeds)
 
         lay.addWidget(self._divider())
 
@@ -1657,6 +1698,8 @@ class RedactPlayerQt(QMainWindow):
             self.scrubber.setValue(0)
             self.lbl_time.setText("00:00:00 / 00:00:00")
 
+        was_primary_removal = (feed_id == 0)
+
         t = self._feed_threads.pop(feed_id, None)
         if t: t.stop()
         target.release()
@@ -1664,10 +1707,35 @@ class RedactPlayerQt(QMainWindow):
         for i, f in enumerate(self.feeds):
             f.feed_id = i
         self.log(f"Feed {feed_id+1} removed.")
+
+        # If the primary was removed but other feeds remain, promote the
+        # next feed to primary and rebase all offsets to it — otherwise
+        # playback would stall (self.video is None) and the surviving feeds'
+        # offset_s values would still be relative to the (now-gone) old
+        # primary, causing instant desync when the user presses Play again.
+        if was_primary_removal and self.feeds:
+            new_primary = self.feeds[0]
+            try:
+                self._init_primary(new_primary)
+            except Exception as e:
+                self.log(f"ERROR promoting new primary: {e}")
+                traceback.print_exc()
+            # Rebase offsets so new primary is the zero reference
+            base = new_primary.offset_s
+            for f in self.feeds:
+                f.offset_s = f.offset_s - base
+            self.master_pos_s         = 0.0
+            self.frame_num            = max(1, self._primary_crop_start() + 1)
+            self._last_tick           = time.time()
+            self._last_rendered_frame = -1
+
         self._rebuild_viewport()
         self._rebuild_sync_offsets()
         self._rebuild_feed_chips()
         self._refresh_audio_track_combo()
+        # Preserve the per-feed slider lock state after a rebuild if still synced
+        self._set_feed_scrubs_enabled(not self._sync_locked())
+        self._update_master_scrubber()
         # The combo may have snapped to a different feed — make sure the
         # QMediaPlayer's source matches what's now selected.
         self._load_audio_source()
@@ -1897,6 +1965,59 @@ class RedactPlayerQt(QMainWindow):
                 feed.cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
             return feed.cap.read()
 
+    # ── master-clock helpers ──────────────────────────────────────────
+    # master_pos_s is always "seconds elapsed since the primary feed's
+    # crop_start". When no crop is set, crop_start is 0 and it is just
+    # seconds since frame 0. Every scrub/step handler must go through
+    # _frame_to_master() so the clock stays consistent with _on_tick_inner().
+    def _primary_crop_start(self):
+        if self.feeds and self.feeds[0].is_cropped:
+            return max(0, self.feeds[0].crop_start_frame)
+        return 0
+
+    def _master_to_frame(self, master_s):
+        fps = self.fps if self.fps else 30.0
+        return int(max(0.0, master_s) * fps) + self._primary_crop_start() + 1
+
+    def _frame_to_master(self, frame_num):
+        fps = self.fps if self.fps else 30.0
+        return max(0.0, (frame_num - 1 - self._primary_crop_start()) / fps)
+
+    def _sync_locked(self):
+        """True once the user has applied a sync (any feed is cropped)."""
+        return bool(self.feeds) and any(f.is_cropped for f in self.feeds)
+
+    def _set_feed_scrubs_enabled(self, enabled: bool):
+        """Lock the entire per-feed playback bar while a sync is active —
+        slider, prev/next step buttons, and sync-mark button are all
+        disabled so the user can only drive playback from the master bar."""
+        tip = "" if enabled else "Locked during sync — use the master bar below"
+        for c in self.feed_canvases:
+            for attr in ("_feed_scrubber", "_btn_prev", "_btn_next", "_btn_sync"):
+                w = getattr(c, attr, None)
+                if w is not None:
+                    w.setEnabled(enabled)
+                    w.setToolTip(tip if attr != "_btn_sync" else
+                                 ("Mark sync point for this feed" if enabled else tip))
+        # Keep the unlock toggle in the SYNC tab in sync with the actual state
+        btn = getattr(self, "_btn_unlock_feeds", None)
+        if btn is not None:
+            btn.setChecked(enabled and self._sync_locked())
+
+    def _toggle_feed_lock(self):
+        """Manually unlock/re-lock per-feed controls from the SYNC tab."""
+        unlocked = self._btn_unlock_feeds.isChecked()
+        self._set_feed_scrubs_enabled(unlocked)
+        # Keep the button checked state consistent (the setter above updates it)
+        self._btn_unlock_feeds.setChecked(unlocked)
+        if unlocked:
+            self._btn_unlock_feeds.setText("🔒  LOCK FEED CONTROLS")
+            self.log("Per-feed controls unlocked — scrubbing a secondary feed "
+                     "will alter its sync offset.")
+        else:
+            self._btn_unlock_feeds.setText("🔓  UNLOCK FEED CONTROLS")
+            self.log("Per-feed controls locked.")
+
     def _on_tick(self):
         """Wall-clock playback tick — advances master_pos_s by real elapsed time.
 
@@ -1992,6 +2113,9 @@ class RedactPlayerQt(QMainWindow):
             self.scrubber.blockSignals(False)
         self.lbl_time.setText(
             f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
+        if hasattr(self, "lbl_master_time"):
+            self.lbl_master_time.setText(
+                f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
 
         # Keep audio locked to video — re-seek if drift exceeds threshold
         self._audio_maybe_resync()
@@ -2001,9 +2125,8 @@ class RedactPlayerQt(QMainWindow):
     def _on_scrubber_moved(self, val):
         if not self.total_frames:
             return
-        fps = self.fps if self.fps else 30.0
-        self.frame_num    = max(0, min(val, self.total_frames))
-        self.master_pos_s = self.frame_num / fps
+        self.frame_num    = max(1, min(val, self.total_frames))
+        self.master_pos_s = self._frame_to_master(self.frame_num)
         self.lbl_time.setText(
             f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
         # During drag defer frame decoding to release; for click/keyboard render now
@@ -2013,8 +2136,10 @@ class RedactPlayerQt(QMainWindow):
 
     def _on_scrubber_released(self):
         self._scrubbing   = False
-        fps               = self.fps if self.fps else 30.0
-        self.master_pos_s = self.frame_num / fps
+        self.master_pos_s = self._frame_to_master(self.frame_num)
+        # Reset wall-clock anchor so playback doesn't skip the scrubbed-over time
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
         if self.feeds:
             self._render_current_frame()
             self._sync_audio_position()
@@ -2036,21 +2161,25 @@ class RedactPlayerQt(QMainWindow):
         if not self.feeds: return
         self.is_playing = False; self.btn_play.setText("▶")
         self._audio_pause()
-        fps = self.fps if self.fps else 30.0
         self.frame_num    = min(self.frame_num + 1, self.total_frames)
-        self.master_pos_s = (self.frame_num - 1) / fps
+        self.master_pos_s = self._frame_to_master(self.frame_num)
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
         self._render_current_frame()
         self._sync_audio_position()
+        self._update_master_scrubber()
 
     def prev_frame_fn(self):
         if not self.feeds: return
         self.is_playing = False; self.btn_play.setText("▶")
         self._audio_pause()
-        fps = self.fps if self.fps else 30.0
         self.frame_num    = max(1, self.frame_num - 1)
-        self.master_pos_s = (self.frame_num - 1) / fps
+        self.master_pos_s = self._frame_to_master(self.frame_num)
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
         self._render_current_frame()
         self._sync_audio_position()
+        self._update_master_scrubber()
 
     def skip_forward_fn(self):
         if not self.feeds: return
@@ -2058,9 +2187,12 @@ class RedactPlayerQt(QMainWindow):
         self._audio_pause()
         fps = self.fps if self.fps else 30.0
         self.frame_num    = min(self.frame_num + int(10 * fps), self.total_frames)
-        self.master_pos_s = (self.frame_num - 1) / fps
+        self.master_pos_s = self._frame_to_master(self.frame_num)
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
         self._render_current_frame()
         self._sync_audio_position()
+        self._update_master_scrubber()
 
     def skip_backward_fn(self):
         if not self.feeds: return
@@ -2068,9 +2200,23 @@ class RedactPlayerQt(QMainWindow):
         self._audio_pause()
         fps = self.fps if self.fps else 30.0
         self.frame_num    = max(1, self.frame_num - int(10 * fps))
-        self.master_pos_s = (self.frame_num - 1) / fps
+        self.master_pos_s = self._frame_to_master(self.frame_num)
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
         self._render_current_frame()
         self._sync_audio_position()
+        self._update_master_scrubber()
+
+    def _update_master_scrubber(self):
+        """Push current frame_num into the global scrubber without emitting."""
+        if not hasattr(self, "scrubber"):
+            return
+        self.scrubber.blockSignals(True)
+        self.scrubber.setValue(self.frame_num)
+        self.scrubber.blockSignals(False)
+        if hasattr(self, "lbl_master_time"):
+            self.lbl_master_time.setText(
+                f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
 
     def _render_current_frame(self):
         """Seek all caps to frame_num and render one frame."""
@@ -2079,13 +2225,12 @@ class RedactPlayerQt(QMainWindow):
             fps = self.fps if self.fps else 30.0
 
             feed0 = self.feeds[0]
-            use_feed_cap = not (self.video and self.video.isOpened())
-            cap = feed0.cap if use_feed_cap else self.video
-            if use_feed_cap:
-                with feed0.cap_lock:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
-                    ret, frame = cap.read()
-            else:
+            # self.video is usually the same object as feed0.cap (set by
+            # _init_primary). Always lock to serialize with FeedDecodeThread
+            # — concurrent seeks on the MSMF backend crash with a COM
+            # assertion (IMFSample pointer already in use).
+            cap = self.video if (self.video and self.video.isOpened()) else feed0.cap
+            with feed0.cap_lock:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, self.frame_num - 1)
                 ret, frame = cap.read()
             if ret and frame is not None and self.feed_canvases:
@@ -2093,12 +2238,15 @@ class RedactPlayerQt(QMainWindow):
                 feed0.current_frame_num = self.frame_num
                 feed0._last_req_frame = self.frame_num - 1
 
-            master_time_s = (self.frame_num - 1) / fps
-
+            # Use master_pos_s (crop-relative) for secondary feeds — same
+            # formula as _on_tick_inner — so step/scrub and playback put
+            # secondaries at the exact same frame for any given clock value.
             tasks = []
             for i, feed in enumerate(self.feeds[1:], 1):
-                local_s      = master_time_s - feed.offset_s
-                target_frame = max(0, min(int(local_s * feed.fps), feed.total_frames - 1))
+                local_s  = self.master_pos_s - feed.offset_s
+                s_start  = feed.crop_start_frame if feed.is_cropped else 0
+                target_frame = max(0, min(int(local_s * feed.fps) + s_start,
+                                          feed.total_frames - 1))
                 tasks.append((i, feed, target_frame,
                               self._decode_pool.submit(
                                   self._decode_feed_frame, feed, target_frame, True)))
@@ -2503,20 +2651,43 @@ class RedactPlayerQt(QMainWindow):
         Lightweight: updates frame number and clock/offset immediately (cheap).
         The expensive decode (cap.set + cap.read) is throttled to ~25fps so
         dragging the slider stays smooth even for 4K H.264 files.
+
+        While a sync is active, non-primary per-feed scrubs are IGNORED —
+        the per-feed sliders are also disabled in the UI, but guard here too
+        so programmatic seeks (◀/▶ step buttons) can't silently desync feeds.
         """
         feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
         if not feed: return
         self.is_playing = False; self.btn_play.setText("▶")
         frame = max(feed.crop_start_frame, min(frame, self._feed_eff_end(feed)-1))
+
+        # During synced playback, only the primary feed can drive the clock.
+        # Redirect a secondary-feed scrub to the primary so all feeds move
+        # together instead of that one feed losing its offset.
+        if feed_id != 0 and self._sync_locked():
+            if self.feeds:
+                primary = self.feeds[0]
+                # Convert this feed's target frame into primary's frame-space
+                local_s = (frame - (feed.crop_start_frame if feed.is_cropped else 0)) / max(feed.fps,1)
+                master_s = local_s + feed.offset_s
+                prim_start = primary.crop_start_frame if primary.is_cropped else 0
+                prim_frame = int(master_s * max(primary.fps,1)) + prim_start + 1
+                self._on_feed_scrub(0, prim_frame)
+            return
+
         feed.current_frame_num = frame
 
         if feed_id == 0:
-            fps = feed.fps if feed.fps else 30.0
             self.frame_num    = frame
-            self.master_pos_s = frame / fps
+            self.master_pos_s = self._frame_to_master(frame)
+            self._last_tick           = time.time()
+            self._last_rendered_frame = -1
             self.scrubber.blockSignals(True)
             self.scrubber.setValue(frame)
             self.scrubber.blockSignals(False)
+            if hasattr(self, "lbl_master_time"):
+                self.lbl_master_time.setText(
+                    f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
             self.lbl_time.setText(
                 f"{FeedState.fmt_time(self.master_pos_s)} / {self.total_dur}")
         else:
@@ -2605,25 +2776,50 @@ class RedactPlayerQt(QMainWindow):
             feed.crop_end_frame   = feed.sync_frame + int(min_dur_s * feed.fps)
             feed.is_cropped       = True
 
+        self.is_playing = False
+        self.btn_play.setText("▶")
+
         # Reset playback to start of cropped range
         self.master_pos_s = 0.0
         self.frame_num    = max(1, self.feeds[0].crop_start_frame)
         fps0 = self.feeds[0].fps
         crop_frames = self.feeds[0].crop_end_frame - self.feeds[0].crop_start_frame
+        # Block signals so setRange/setValue don't fire _on_scrubber_moved
+        # as a side effect — that handler calls _sync_audio_position with
+        # intermediate state and also re-seeks the video caps, producing
+        # the audible strobe when the user subsequently presses play.
+        self.scrubber.blockSignals(True)
         self.scrubber.setRange(self.feeds[0].crop_start_frame,
                                self.feeds[0].crop_end_frame)
         self.scrubber.setValue(self.feeds[0].crop_start_frame)
+        self.scrubber.blockSignals(False)
         self.lbl_time.setText(
             f"00:00:00 / {FeedState.fmt_time(min_dur_s)}")
 
-        # Seek all feeds to their crop start and show the first cropped frame
+        # Seek all feeds to their crop start and show the first cropped frame.
+        # Use cap_lock to serialize with FeedDecodeThread — without this the
+        # MSMF backend on Windows asserts when two threads touch the same
+        # COM IMFSample pointer concurrently.
         for i, feed in enumerate(self.feeds):
             feed.current_frame_num = feed.crop_start_frame   # keep label in sync
-            feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
-            ret, img = feed.cap.read()
+            with feed.cap_lock:
+                feed.cap.set(cv2.CAP_PROP_POS_FRAMES, feed.crop_start_frame)
+                ret, img = feed.cap.read()
             if ret and i < len(self.feed_canvases):
                 self.feed_canvases[i].display_frame(img)
                 self.feed_canvases[i]._update_feed_bar()
+
+        # Lock per-feed scrubbers so dragging one feed's slider can't rewrite
+        # its offset_s and break the sync — only the master bar moves time now.
+        self._set_feed_scrubs_enabled(False)
+        # Reset the unlock toggle to locked state
+        btn = getattr(self, "_btn_unlock_feeds", None)
+        if btn is not None:
+            btn.setChecked(False)
+            btn.setText("🔓  UNLOCK FEED CONTROLS")
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
+        self._update_master_scrubber()
 
         lines = [f"F{f.feed_id+1}:{f.offset_s:+.2f}s" for f in self.feeds]
         self._sync_result_lbl.setText(
@@ -2649,6 +2845,16 @@ class RedactPlayerQt(QMainWindow):
             canvas._update_feed_bar()
         self._crop_preview_lbl.setText("Crop reset.")
         self._sync_result_lbl.setText("")
+        # Unlock per-feed scrubbers now that sync is no longer active
+        self._set_feed_scrubs_enabled(True)
+        # Reset the unlock toggle
+        btn = getattr(self, "_btn_unlock_feeds", None)
+        if btn is not None:
+            btn.setChecked(False)
+            btn.setText("🔓  UNLOCK FEED CONTROLS")
+        self._last_tick           = time.time()
+        self._last_rendered_frame = -1
+        self._update_master_scrubber()
         self.log("Crop reset — full video range restored.")
 
     def _refresh_sync_panel(self):
@@ -3060,15 +3266,14 @@ class RedactPlayerQt(QMainWindow):
         current master playback time. Returns None if no active source."""
         fid = self._audio_current_feed_id
         if fid == self.MIC_TRACK_ID:
-            # Mic.wav is independent of any feed's video; its position within
-            # the wav file at master_pos_s=0 is (ref_crop_start - mic_offset).
-            # If that goes negative (mic starts after the common window), the
-            # mic is already trimmed to start at zero — matches _export_mic_wav.
             mic_offset = getattr(self, "_mic_audio_offset_s", 0.0)
             ref_start = 0.0
             if self.feeds and self.feeds[0].is_cropped and self.feeds[0].fps:
                 ref_start = self.feeds[0].crop_start_frame / self.feeds[0].fps
-            return max(0.0, self.master_pos_s + ref_start - mic_offset)
+            pos = self.master_pos_s + ref_start - mic_offset
+            if pos < 0:
+                return None
+            return pos
         feed = next((f for f in self.feeds if f.feed_id == fid), None)
         if feed is None:
             return None
@@ -3090,6 +3295,9 @@ class RedactPlayerQt(QMainWindow):
             return
         t = self._audio_feed_time_s()
         if t is None:
+            if (self._audio_player.playbackState()
+                    == QMediaPlayer.PlaybackState.PlayingState):
+                self._audio_player.pause()
             return
         try:
             self._audio_player.setPosition(int(t * 1000))
@@ -3099,8 +3307,11 @@ class RedactPlayerQt(QMainWindow):
     def _audio_play(self):
         if self._audio_player is None or not self._audio_current_source:
             return
-        self._sync_audio_position()
+        t = self._audio_feed_time_s()
+        if t is None:
+            return
         try:
+            self._audio_player.setPosition(int(t * 1000))
             self._audio_player.setPlaybackRate(float(self.playback_speed))
             self._audio_player.play()
         except Exception:
@@ -3117,12 +3328,20 @@ class RedactPlayerQt(QMainWindow):
     def _audio_maybe_resync(self):
         """Called each tick during playback: re-seek if audio drifts beyond
         the threshold (e.g. after a hiccup or speed change)."""
-        if (self._audio_player is None
-                or not self._audio_current_source
-                or self._audio_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState):
+        if self._audio_player is None or not self._audio_current_source:
             return
         t = self._audio_feed_time_s()
+        playing = (self._audio_player.playbackState()
+                   == QMediaPlayer.PlaybackState.PlayingState)
         if t is None:
+            if playing:
+                self._audio_player.pause()
+            return
+        if not playing and self.is_playing:
+            self._audio_player.setPosition(int(t * 1000))
+            self._audio_player.play()
+            return
+        if not playing:
             return
         cur = self._audio_player.position() / 1000.0
         if abs(cur - t) > self._audio_resync_threshold_s:
@@ -3552,9 +3771,11 @@ class RedactPlayerQt(QMainWindow):
         # Reset master clock to beginning of the common window
         self.master_pos_s = 0.0
         self.frame_num    = max(1, self.feeds[0].crop_start_frame)
+        self.scrubber.blockSignals(True)
         self.scrubber.setRange(self.feeds[0].crop_start_frame,
                                self.feeds[0].crop_end_frame)
         self.scrubber.setValue(self.feeds[0].crop_start_frame)
+        self.scrubber.blockSignals(False)
         self.lbl_time.setText(f"00:00:00 / {FeedState.fmt_time(common_dur_s)}")
 
         # Seek every synced feed to its crop start and refresh its canvas
