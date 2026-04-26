@@ -2914,70 +2914,96 @@ class RedactPlayerQt(QMainWindow):
                 "Place ffmpeg.exe next to main_qt.py.")
         return [ff]+list(args)
 
-    def _export_feed(self, feed_id: int):
-        """Export one feed respecting crop range. Stream-copy = 4K original quality."""
-        feed = next((f for f in self.feeds if f.feed_id==feed_id), None)
-        if not feed: return
-        out_dir = QFileDialog.getExistingDirectory(self,"Select output folder","./")
-        if not out_dir: return
-        base     = os.path.splitext(os.path.basename(feed.file_path))[0]
-        out_path = os.path.join(out_dir, base+"_export.mp4")
-        # Path 1: redaction chunks (feed 0 only)
-        if feed_id==0 and self.num_of_video_chunks and os.path.exists("temp_dir/redact/4K"):
-            with open("./temp_dir/videos.txt","w") as fh:
-                for i in range(1,self.num_of_video_chunks+1):
-                    fh.write(f"file 'redact/4K/video_{i}.mp4'\n")
-            try:
-                subprocess.run(self._ffmpeg_cmd("-y","-f","concat","-safe","0",
-                    "-i","./temp_dir/videos.txt","-c","copy",out_path),
-                    check=True,capture_output=True)
-                self.log(f"Exported -> {out_path}"); return
-            except (FileNotFoundError,subprocess.CalledProcessError) as e:
-                self.log(f"Export error: {e}"); return
-        # Path 2+3: stream-copy with optional crop window
+    def _build_export_cmd(self, feed, out_path: str) -> list | None:
+        """Build an ffmpeg export command for one feed.
+
+        Always stream-copies video. If feed.audio_path is set, muxes the WAV
+        in as AAC — no separate "Export with Audio" step needed.
+        Returns None if ffmpeg is not found.
+        """
         try:
             cmd = self._ffmpeg_cmd("-y")
         except FileNotFoundError as e:
-            self.log(str(e)); return
-        if feed.crop_start_frame > 0:
-            cmd += ["-ss", f"{feed.crop_start_frame/max(feed.fps,1):.6f}"]
+            self.log(str(e)); return None
+
+        crop_start_s = round(feed.crop_start_frame / max(feed.fps, 1))                        if feed.crop_start_frame > 0 else 0.0
+        crop_dur_s   = ((feed.crop_end_frame - feed.crop_start_frame) / max(feed.fps, 1)
+                        if feed.crop_end_frame > 0 else None)
+
+        audio_path = getattr(feed, "audio_path", None)
+        has_audio  = bool(audio_path and os.path.exists(audio_path))
+
+        # Video input (with optional seek)
+        if crop_start_s > 0:
+            cmd += ["-ss", f"{crop_start_s:.1f}"]
         cmd += ["-i", feed.file_path]
-        if feed.crop_end_frame > 0:
-            dur = (feed.crop_end_frame-feed.crop_start_frame)/max(feed.fps,1)
-            cmd += ["-t", f"{dur:.6f}"]
-        cmd += ["-c","copy", out_path]
+
+        # Audio input (WAV seek matches video seek)
+        if has_audio:
+            cmd += ["-ss", f"{max(0.0, crop_start_s):.1f}", "-i", audio_path]
+
+        # Duration cap
+        if crop_dur_s is not None:
+            cmd += ["-t", f"{crop_dur_s:.6f}"]
+
+        # Output mapping
+        if has_audio:
+            cmd += ["-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out_path]
+        else:
+            cmd += ["-c", "copy", out_path]
+
+        return cmd
+
+    def _export_feed(self, feed_id: int):
+        feed = next((f for f in self.feeds if f.feed_id == feed_id), None)
+        if not feed: return
+        out_dir = QFileDialog.getExistingDirectory(self, "Select output folder", "./")
+        if not out_dir: return
+        base     = os.path.splitext(os.path.basename(feed.file_path))[0]
+        out_path = os.path.join(out_dir, base + "_export.mp4")
+        # Redaction chunks (feed 0 only, no audio mux in this path)
+        if feed_id == 0 and self.num_of_video_chunks and os.path.exists("temp_dir/redact/4K"):
+            with open("./temp_dir/videos.txt", "w") as fh:
+                for i in range(1, self.num_of_video_chunks + 1):
+                    fh.write(f"file 'redact/4K/video_{i}.mp4'\n")
+            try:
+                subprocess.run(self._ffmpeg_cmd("-y", "-f", "concat", "-safe", "0",
+                    "-i", "./temp_dir/videos.txt", "-c", "copy", out_path),
+                    check=True, capture_output=True)
+                self.log(f"Exported -> {out_path}"); return
+            except (FileNotFoundError, subprocess.CalledProcessError) as e:
+                self.log(f"Export error: {e}"); return
+        # Build cmd — audio muxed in automatically if feed.audio_path is set
+        cmd = self._build_export_cmd(feed, out_path)
+        if cmd is None: return
+        has_audio = bool(getattr(feed, "audio_path", None))
+        self.log(f"Exporting {feed.label}" + (" + audio" if has_audio else "") + "…")
         try:
-            subprocess.run(cmd,check=True,capture_output=True)
-            self.log(f"Exported -> {out_path}")
+            subprocess.run(cmd, check=True, capture_output=True)
+            self.log(f"  -> {out_path}")
         except subprocess.CalledProcessError as e:
-            self.log(f"Export error: {e.stderr.decode(errors='replace')}")
+            self.log(f"  FAIL: {e.stderr.decode(errors='replace')}")
 
     def _export_all_cropped(self):
-        """Export all feeds with their crop ranges in one go."""
+        """Export all feeds — video + assigned audio if any."""
         if not self.feeds: self.log("No feeds loaded."); return
-        out_dir = QFileDialog.getExistingDirectory(self,"Select output folder","./")
+        out_dir = QFileDialog.getExistingDirectory(self, "Select output folder", "./")
         if not out_dir: return
         for feed in self.feeds:
             self._export_feed_to(feed, out_dir)
 
     def _export_feed_to(self, feed, out_dir):
+        """Export one feed to out_dir — audio muxed in if feed.audio_path is set."""
         base     = os.path.splitext(os.path.basename(feed.file_path))[0]
-        out_path = os.path.join(out_dir, base+"_export.mp4")
-        try:
-            cmd = self._ffmpeg_cmd("-y")
-        except FileNotFoundError as e:
-            self.log(str(e)); return
-        if feed.crop_start_frame > 0:
-            cmd += ["-ss", f"{feed.crop_start_frame/max(feed.fps,1):.6f}"]
-        cmd += ["-i", feed.file_path]
-        if feed.crop_end_frame > 0:
-            dur = (feed.crop_end_frame-feed.crop_start_frame)/max(feed.fps,1)
-            cmd += ["-t", f"{dur:.6f}"]
-        cmd += ["-c","copy",out_path]
-        self.log(f"Exporting {feed.label}...")
+        out_path = os.path.join(out_dir, base + "_export.mp4")
+        cmd = self._build_export_cmd(feed, out_path)
+        if cmd is None: return
+        has_audio = bool(getattr(feed, "audio_path", None))
+        self.log(f"Exporting {feed.label}" + (" + audio" if has_audio else "") + "…")
         QApplication.processEvents()
         try:
-            subprocess.run(cmd,check=True,capture_output=True)
+            subprocess.run(cmd, check=True, capture_output=True)
             self.log(f"  -> {out_path}")
         except subprocess.CalledProcessError as e:
             self.log(f"  FAIL: {e.stderr.decode(errors='replace')}")
